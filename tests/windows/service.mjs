@@ -646,6 +646,8 @@ async function test(measure) {
     }
   });
 
+  if (measure) await part("13. Measurements", () => measureAll(page, v, id, key));
+
   await part("9. The secure desktop", async () => {
     const w = await window("secure");
     try {
@@ -674,12 +676,19 @@ async function test(measure) {
       await until(() => desktop() !== "Default", "the lock screen", 10000);
       await until(async () => !(await quadrantsShown(page)), "the picture of the lock screen", 10000);
       await sleep(2000);
-      await page.click("#v-keys");
-      await page.click("#v-keys-menu [data-keys=cad]");
-      await sleep(3000);
-      await typeKeys(page, pw);
-      await page.keyboard.press("Enter");
-      await until(() => desktop() === "Default", "the desktop after typing the password at the lock screen", 30000);
+      for (let attempt = 1; ; attempt++) {
+        await page.click("#v-keys");
+        await page.click("#v-keys-menu [data-keys=cad]");
+        await sleep(5000);
+        await typeKeys(page, pw);
+        await page.keyboard.press("Enter");
+        const unlocked = await until(() => desktop() === "Default", "", 15000).then(() => true, () => false);
+        console.log(`lock screen, attempt ${attempt}: ${unlocked ? "unlocked" : `still locked, input desktop ${desktop()}`}`);
+        if (unlocked) break;
+        if (attempt === 3) throw new Error("typing the password at the lock screen did not unlock it");
+        await page.keyboard.press("Escape");
+        await sleep(2000);
+      }
       assert.equal(await v.state(), "live", "the session did not survive the lock screen");
       await checkQuadrants(page, "after unlocking");
 
@@ -717,7 +726,6 @@ async function test(measure) {
     }
   });
 
-  if (measure) await part("13. Measurements", () => measureAll(page, v, id, key));
 
   await part("10. Service life", async () => {
     await v.connect(id, key);
