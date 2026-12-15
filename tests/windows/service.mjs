@@ -1,0 +1,576 @@
+// End to end on a Windows runner: the real server, farsight.exe installed as a service,
+// and the web page in headless Edge. The screen, input, banner, clipboard and files are
+// checked through tests/windows/testwin.cs. Run by .github/workflows/windows.yml after
+// `./x windows`; it installs a service and changes machine settings, so never run it on
+// a computer someone uses. `node service.mjs measure` also measures frame rate and CPU.
+import assert from "node:assert/strict";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import net from "node:net";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const { chromium } = createRequire(new URL("../e2e/package.json", import.meta.url))("playwright-core");
+
+const ROOT = fileURLToPath(new URL("../../", import.meta.url));
+const HERE = join(ROOT, "tests", "windows");
+const EXE = join(ROOT, "dist", "farsight.exe");
+const PASSWORD = "windows test password that is long enough";
+const OPERATOR = "Test Operator";
+const INSTALLED = join(process.env.ProgramFiles, "Farsight");
+const tmp = mkdtempSync(join(process.env.RUNNER_TEMP ?? process.env.TEMP, "farsight-"));
+const TESTWIN = join(tmp, "testwin.exe");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const children = new Set();
+const started = [];
+const skipped = [];
+process.on("exit", () => children.forEach((c) => c.kill()));
+
+function step(text) {
+  console.log(`\n== ${text}`);
+}
+function skip(what, why) {
+  skipped.push(what);
+  console.log(`SKIPPED: ${what}: ${why}`);
+}
+
+// Starts a program and keeps its output, printed if the test fails.
+function start(name, file, args, env = {}) {
+  const c = spawn(file, args, { env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  c.out = "";
+  c.stdout.on("data", (d) => (c.out += d));
+  c.stderr.on("data", (d) => (c.out += d));
+  c.exited = new Promise((r) => c.once("exit", (code) => r(code)));
+  c.exited.then(() => children.delete(c));
+  c.label = name;
+  children.add(c);
+  started.push(c);
+  return c;
+}
+
+function run(file, args, opts = {}) {
+  const r = spawnSync(file, args, { encoding: "utf8", windowsHide: true, timeout: 120000, ...opts });
+  return { code: r.status, out: `${r.stdout ?? ""}${r.stderr ?? ""}`.trim() };
+}
+
+function ps(script) {
+  const r = run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `$ErrorActionPreference='Stop'; ${script}`]);
+  if (r.code !== 0) throw new Error(`PowerShell failed: ${script}\n${r.out}`);
+  return r.out;
+}
+
+async function until(fn, what, ms = 15000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await sleep(100);
+  }
+}
+
+async function freePort() {
+  const s = net.createServer().listen(0, "127.0.0.1");
+  await new Promise((r) => s.once("listening", r));
+  const { port } = s.address();
+  await new Promise((r) => s.close(r));
+  return port;
+}
+
+async function server(port, origin, data) {
+  const s = start("server", join(ROOT, "dist", "farsight-server.exe"), [], {
+    FARSIGHT_ORIGIN: origin,
+    FARSIGHT_LISTEN: `127.0.0.1:${port}`,
+    FARSIGHT_ADMIN_PASSWORD: PASSWORD,
+    FARSIGHT_OPERATOR: OPERATOR,
+    FARSIGHT_DATA: data,
+    FARSIGHT_WEB: join(ROOT, "web"),
+  });
+  await until(() => fetch(`http://127.0.0.1:${port}/healthz`).then((r) => r.ok, () => false), "the server");
+  return s;
+}
+
+// The helper window and tools.
+function testwin(...args) {
+  const r = run(TESTWIN, args);
+  if (r.code !== 0) throw new Error(`testwin ${args.join(" ")}: ${r.out}`);
+  return r.out;
+}
+const find = (cls) => JSON.parse(testwin("find", cls));
+
+// A window over the primary monitor that logs the input it gets. Returns its log reader.
+async function window(name, mode = "") {
+  const file = join(tmp, `${name}.jsonl`);
+  const w = start(name, TESTWIN, ["window", file, mode].filter(Boolean));
+  w.file = file;
+  w.log = () => (existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse) : []);
+  await until(() => w.log().some((m) => m.t === "ready"), "the test window");
+  await sleep(500);
+  return w;
+}
+
+// The page.
+async function signIn(page, origin) {
+  await page.goto(origin);
+  await page.waitForSelector("#signin:not([hidden])");
+  await page.fill("#password", PASSWORD);
+  await page.click("#signin-form button[type=submit]");
+  await page.waitForSelector("#console:not([hidden])");
+}
+
+async function enrolToken(page, origin) {
+  await page.click("#enroll-open");
+  await page.waitForSelector("#enroll-dialog[open] #enroll-command:text('--token')");
+  const command = await page.textContent("#enroll-command");
+  assert.match(command, new RegExp(`^farsight\\.exe install --server ${origin} --token [0-9a-f]{32}$`));
+  await page.click("#enroll-dialog [data-close]");
+  return command.split(" ").pop();
+}
+
+const viewer = (page) => ({
+  stateIs: (s, timeout = 20000) =>
+    page.waitForFunction((s) => !document.getElementById("v-state").hidden && document.getElementById("v-state").dataset.state === s, s, { timeout }),
+  state: () => page.evaluate(() => (document.getElementById("v-state").hidden ? "live" : document.getElementById("v-state").dataset.state)),
+  live: () => page.waitForFunction(() => document.getElementById("v-state").hidden && document.getElementById("v-canvas").width > 0, null, { timeout: 20000 }),
+  connect: async (id, key) => {
+    await page.goto(new URL("/", page.url()).href);
+    await page.waitForSelector(`#machines li.online[data-id="${id}"]`, { timeout: 20000 });
+    await page.click(`#machines li[data-id="${id}"] [data-act=connect]`);
+    await page.fill("#key-input", key);
+    await page.click("#key-form button[type=submit]");
+  },
+  disconnect: async () => {
+    await page.click("#v-disconnect");
+    await page.waitForSelector("#console:not([hidden])");
+  },
+});
+
+// Where screen pixel (x, y) is on the page.
+async function at(page, x, y) {
+  const d = await page.evaluate(() => {
+    const c = document.getElementById("v-canvas");
+    const r = c.getBoundingClientRect();
+    const s = Math.min(r.width / c.width, r.height / c.height);
+    return { left: r.left + (r.width - c.width * s) / 2, top: r.top + (r.height - c.height * s) / 2, scale: s };
+  });
+  return [d.left + (x + 0.5) * d.scale, d.top + (y + 0.5) * d.scale];
+}
+
+async function pixels(page, points) {
+  return page.evaluate((points) => {
+    const ctx = document.getElementById("v-canvas").getContext("2d");
+    return points.map(([x, y]) => [...ctx.getImageData(x, y, 1, 1).data.slice(0, 3)]);
+  }, points);
+}
+
+const QUADRANTS = [
+  [256, 192, [255, 0, 0]],
+  [768, 192, [0, 255, 0]],
+  [256, 576, [0, 0, 255]],
+  [768, 576, [255, 255, 255]],
+];
+
+async function checkQuadrants(page, label) {
+  await page.waitForFunction(() => document.getElementById("v-canvas").width === 1024 && document.getElementById("v-canvas").height === 768, null, { timeout: 10000 });
+  let got;
+  await until(async () => {
+    got = await pixels(page, QUADRANTS.map(([x, y]) => [x, y]));
+    return QUADRANTS.every(([, , want], i) => want.every((v, k) => Math.abs(v - got[i][k]) <= 24));
+  }, `the test window's colours on the canvas (${label}); last read ${JSON.stringify(got)}`, 10000);
+  console.log(`${label}: canvas shows ${got.map((c) => c.join(",")).join(" ")}`);
+}
+
+const installedConfig = () => JSON.parse(ps(`Get-Content -Raw '${join(INSTALLED, "config.json")}'`));
+const services = () => ps("Get-CimInstance Win32_Process -Filter \"Name='farsight.exe'\" | ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.CommandLine }");
+function rolePid(role) {
+  const line = services().split("\n").find((l) => new RegExp(`"?\\s+${role}\\s*$`).test(l.trim()));
+  return line ? Number(line.trim().split(" ")[0]) : null;
+}
+
+// Runs a PowerShell script as the ordinary user USER, returns what it printed.
+function asUser(user, pass, script) {
+  const dir = "C:\\Users\\Public\\farsight-test";
+  mkdirSync(dir, { recursive: true });
+  ps(`icacls '${dir}' /grant '*S-1-1-0:(OI)(CI)M' | Out-Null`);
+  const file = join(dir, `${randomBytes(4).toString("hex")}.ps1`);
+  const out = `${file}.out`;
+  writeFileSync(file, `& { ${script} } *> '${out}'`);
+  ps(
+    `$c = [pscredential]::new('${user}', (ConvertTo-SecureString '${pass}' -AsPlainText -Force)); ` +
+      `Start-Process powershell.exe -Credential $c -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${file}'`,
+  );
+  return readFileSync(out, "utf8").replace(/^\uFEFF/, "").trim();
+}
+
+async function test(measure) {
+  step("Helper");
+  const csc = join(process.env.WINDIR, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
+  execFileSync(csc, ["/nologo", "/target:exe", `/out:${TESTWIN}`, "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", join(HERE, "testwin.cs")], { stdio: "inherit" });
+  console.log(`input desktop: ${testwin("desktop")}`);
+
+  const port = await freePort();
+  const origin = `http://127.0.0.1:${port}`;
+  const data = join(tmp, "data");
+  mkdirSync(data);
+  let srv = await server(port, origin, data);
+  const browser = await chromium.launch({ channel: "msedge" });
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 1000 } });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(String(e)));
+  const v = viewer(page);
+  await signIn(page, origin);
+
+  // ---------------------------------------------------------------- 3. Install
+  step("3. Install as a service");
+  assert.ok(!existsSync(INSTALLED), "Farsight is installed before the test");
+  const sasBefore = run("reg", ["query", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", "/v", "SoftwareSASGeneration"]).code;
+  assert.notEqual(sasBefore, 0, "SoftwareSASGeneration is already configured on this runner");
+
+  let r = run(EXE, ["install", "--server", origin, "--token", "0".repeat(32)]);
+  console.log(`bad token: exit ${r.code}: ${r.out}`);
+  assert.equal(r.code, 1);
+  assert.ok(!existsSync(INSTALLED), "a bad token created the folder");
+  assert.notEqual(run("sc.exe", ["query", "Farsight"]).code, 0, "a bad token created the service");
+
+  const token = await enrolToken(page, origin);
+  r = run("powershell.exe", ["-NoProfile", "-Command", `& '${EXE}' install --server ${origin} --token ${token} | Out-String; exit $LASTEXITCODE`]);
+  console.log(`install from PowerShell: exit ${r.code}:\n${r.out}`);
+  assert.equal(r.code, 0);
+  assert.match(r.out, /Farsight is installed and running\./);
+  assert.match(r.out, /Set the machine policy SoftwareSASGeneration to 1/);
+  const key = r.out.match(/Access key:\s+(\S+)/)[1];
+  const config = installedConfig();
+  const id = config.machine;
+  assert.deepEqual(readdirSync(INSTALLED).sort(), ["config.json", "farsight.exe"]);
+
+  const qc = run("sc.exe", ["qc", "Farsight"]).out;
+  console.log(qc);
+  assert.ok(qc.includes(`BINARY_PATH_NAME   : "${join(INSTALLED, "farsight.exe")}" service`), "quoted service path");
+  assert.match(qc, /START_TYPE\s+: 2\s+AUTO_START/);
+  assert.match(qc, /SERVICE_START_NAME : LocalSystem/);
+  const qf = run("sc.exe", ["qfailure", "Farsight"]).out;
+  console.log(qf);
+  assert.match(qf, /RESET_PERIOD \(in seconds\)\s+: 86400/);
+  assert.match(qf, /RESTART -- Delay = 5000 milliseconds[\s\S]*RESTART -- Delay = 30000 milliseconds[\s\S]*RESTART -- Delay = 60000 milliseconds/);
+  assert.match(run("sc.exe", ["qfailureflag", "Farsight"]).out, /FAILURE_ACTIONS_ON_NONCRASH_FAILURES: TRUE/);
+
+  const uninstallKey = "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Farsight";
+  const entry = run("reg", ["query", uninstallKey]).out;
+  console.log(entry);
+  assert.ok(entry.includes(`UninstallString    REG_SZ    "${join(INSTALLED, "farsight.exe")}" uninstall`));
+  assert.match(entry, /FarsightSetSoftwareSASGeneration\s+REG_DWORD\s+0x1/);
+  assert.match(run("reg", ["query", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", "/v", "SoftwareSASGeneration"]).out, /0x1/);
+  const source = run("reg", ["query", "HKLM\\SYSTEM\\CurrentControlSet\\Services\\EventLog\\Application\\Farsight"]).out;
+  assert.ok(source.includes(join(INSTALLED, "farsight.exe")), source);
+
+  // Access: SYSTEM and Administrators only on config.json; users may not write the folder.
+  const acl = ps(`(Get-Acl '${join(INSTALLED, "config.json")}').Access | ForEach-Object { '{0} {1} {2} {3}' -f $_.IdentityReference, $_.FileSystemRights, $_.AccessControlType, $_.IsInherited }; (Get-Acl '${join(INSTALLED, "config.json")}').AreAccessRulesProtected`);
+  console.log(`config.json:\n${acl}`);
+  assert.deepEqual(acl.split(/\r?\n/).sort(), ["BUILTIN\\Administrators FullControl Allow False", "NT AUTHORITY\\SYSTEM FullControl Allow False", "True"].sort());
+  const user = "farsight-user";
+  const pass = `Pw-${randomBytes(9).toString("base64url")}9a!`;
+  ps(`New-LocalUser -Name '${user}' -Password (ConvertTo-SecureString '${pass}' -AsPlainText -Force) -AccountNeverExpires | Out-Null`);
+  const asOrdinary = asUser(
+    user,
+    pass,
+    `whoami /groups | Select-String 'Mandatory Label' | ForEach-Object { $_.Line.Split(' ')[0..2] -join ' ' }
+     try { Get-Content '${join(INSTALLED, "config.json")}' | Out-Null; 'read config.json' } catch { 'cannot read config.json' }
+     try { Set-Content '${join(INSTALLED, "planted.dll")}' 'x'; 'wrote a file in the folder' } catch { 'cannot write in the folder' }
+     try { Set-Content '${join(INSTALLED, "farsight.exe")}' 'x'; 'replaced farsight.exe' } catch { 'cannot replace farsight.exe' }`,
+  );
+  console.log(`as an ordinary user:\n${asOrdinary}`);
+  assert.match(asOrdinary, /cannot read config\.json/);
+  assert.match(asOrdinary, /cannot write in the folder/);
+  assert.match(asOrdinary, /cannot replace farsight\.exe/);
+
+  // Again from cmd, with no token: keeps the identity and key.
+  const bat = join(tmp, "update.bat");
+  writeFileSync(bat, `@"${EXE}" install\r\n@echo exit %errorlevel%\r\n`);
+  r = run("cmd.exe", ["/c", bat]);
+  console.log(`install again from cmd:\n${r.out}`);
+  assert.match(r.out, /Farsight is updated and running\.[\s\S]*The access key is unchanged\.[\s\S]*exit 0/);
+  const again = installedConfig();
+  for (const k of ["machine", "identity", "access_key", "server"]) assert.equal(again[k], config[k], `${k} changed on update`);
+  writeFileSync(bat, `@"${EXE}" install --token nothex\r\n@echo exit %errorlevel%\r\n`);
+  r = run("cmd.exe", ["/c", bat]);
+  console.log(`bad arguments from cmd:\n${r.out}`);
+  assert.match(r.out, /--token must be[\s\S]*exit 2/);
+
+  // ---------------------------------------------------------------- 4. Frames
+  step("4. Frames of the real desktop");
+  const win = await window("input");
+  await v.connect(id, key.toLowerCase());
+  await v.live();
+  await checkQuadrants(page, "connected");
+  const events = ps("Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Farsight'} -MaxEvents 20 | ForEach-Object { $_.Message }");
+  console.log(`events:\n${events}`);
+  assert.match(events, /session started: operator "Test Operator", control true, clipboard true, files true/);
+  assert.doesNotMatch(events, /cannot be found|could not be found/i);
+
+  // ---------------------------------------------------------------- 5. Input
+  step("5. Input");
+  const mark = () => win.log().length;
+  const since = (n) => win.log().slice(n);
+  // Focus the test window with a click.
+  await page.mouse.click(...(await at(page, 512, 600)));
+  let n = mark();
+  for (const [x, y] of [[0, 0], [1023, 0], [0, 767], [1023, 767], [512, 384]]) {
+    await page.mouse.move(...(await at(page, x, y)));
+    await until(() => since(n).some((m) => m.t === "mouse" && m.what === "move" && m.x === x && m.y === y), `the pointer at ${x},${y}`, 5000);
+  }
+  n = mark();
+  await page.mouse.down({ button: "left" });
+  await page.mouse.up({ button: "left" });
+  await page.mouse.down({ button: "middle" });
+  await page.mouse.up({ button: "middle" });
+  await page.mouse.down({ button: "right" });
+  await page.mouse.up({ button: "right" });
+  const cdp = await ctx.newCDPSession(page);
+  const [cx, cy] = await at(page, 512, 384);
+  for (const button of ["back", "forward"]) {
+    const buttons = button === "back" ? 8 : 16;
+    await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: cx, y: cy, button, buttons, clickCount: 1 });
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: cx, y: cy, button, buttons: 0, clickCount: 1 });
+  }
+  await page.mouse.wheel(0, 100);
+  await page.mouse.wheel(100, 0);
+  const wantMouse = ["down 0", "up 0", "down 1", "up 1", "down 2", "up 2", "down 3", "up 3", "down 4", "up 4", "wheel -120", "hwheel 120"];
+  const gotMouse = () => since(n).filter((m) => m.t === "mouse" && m.what !== "move").map((m) => m.what);
+  await until(() => gotMouse().length >= wantMouse.length, `mouse buttons and wheels; got ${gotMouse()}`, 5000).catch(() => {});
+  assert.deepEqual(gotMouse(), wantMouse);
+  assert.ok(since(n).filter((m) => m.t === "mouse").every((m) => m.injected), "mouse input is marked injected");
+
+  // Keys: scan code, extended flag and up or down as the hook saw them.
+  await page.mouse.click(cx, cy);
+  await sleep(300);
+  n = mark();
+  const presses = [
+    ["KeyA", "1e"], ["Shift+KeyA", "2a 1e"], ["ArrowLeft", "4be"], ["ArrowUp", "48e"], ["ArrowRight", "4de"], ["ArrowDown", "50e"],
+    ["Numpad0", "52"], ["Numpad5", "4c"], ["Numpad9", "49"], ["NumpadAdd", "4e"], ["NumpadMultiply", "37"], ["NumpadDivide", "35e"],
+    ["NumpadDecimal", "53"], ["NumpadEnter", "1ce"], ["NumLock", "45e"], ["NumLock", "45e"], ["Pause", "45"],
+  ];
+  const want = [];
+  for (const [k, scans] of presses) {
+    await page.keyboard.press(k);
+    const s = scans.split(" ");
+    want.push(...s.map((x) => `${x}d`), ...s.reverse().map((x) => `${x}u`));
+  }
+  // Key repeat: two downs and one up.
+  await page.keyboard.down("KeyB");
+  await page.keyboard.down("KeyB");
+  await page.keyboard.up("KeyB");
+  want.push("30d", "30d", "30u");
+  const keyLog = () => since(n).filter((m) => m.t === "key" && m.vk !== 0xe7);
+  const short = (m) => `${m.sc.toString(16)}${m.ext ? "e" : ""}${m.up ? "u" : "d"}`;
+  await until(() => keyLog().length >= want.length, "the keys", 5000).catch(() => {});
+  assert.deepEqual(keyLog().map(short), want);
+  assert.ok(keyLog().every((m) => m.injected), "keys are marked injected");
+  const vkOf = (sc) => keyLog().find((m) => short(m) === sc)?.vk;
+  assert.deepEqual([vkOf("1ed"), vkOf("2ad"), vkOf("45ed"), vkOf("45d")], [0x41, 0xa0, 0x90, 0x13], "virtual keys");
+
+  // Text, as characters the window received.
+  const text = "héllo € \u{1F600}";
+  n = mark();
+  await page.keyboard.insertText(text);
+  const chars = () => since(n).filter((m) => m.t === "char").map((m) => m.c);
+  const units = [...text].flatMap((c) => [...Array(c.length).keys()].map((i) => c.charCodeAt(i)));
+  await until(() => chars().length >= units.length, "the text", 5000).catch(() => {});
+  assert.deepEqual(chars(), units);
+  const letters = win.log().filter((m) => m.t === "char" && /[aAb]/.test(String.fromCharCode(m.c))).map((m) => String.fromCharCode(m.c)).join("");
+  assert.ok(letters.startsWith("aAbb"), `letters typed into the elevated test window: ${letters}`);
+
+  // AltGr, Print Screen and the Windows key, which can move the focus, come last.
+  n = mark();
+  for (const k of ["AltRight", "PrintScreen", "MetaLeft", "Escape"]) {
+    await page.keyboard.press(k);
+    await sleep(300);
+  }
+  const special = ["38ed", "38eu", "37ed", "37eu", "5bed", "5beu", "1d", "1u"];
+  await until(() => keyLog().length >= special.length, "the special keys", 5000).catch(() => {});
+  assert.deepEqual(keyLog().map(short), special);
+  assert.deepEqual([vkOf("38ed"), vkOf("37ed"), vkOf("5bed")], [0xa5, 0x2c, 0x5b], "virtual keys of AltGr, Print Screen and Windows");
+
+  // Held keys and a held button when the connection drops: the agent lets go.
+  await page.mouse.click(cx, cy);
+  n = mark();
+  await page.keyboard.down("ShiftLeft");
+  await page.keyboard.down("KeyQ");
+  await page.mouse.move(...(await at(page, 300, 300)));
+  await page.mouse.down();
+  await until(() => since(n).some((m) => m.t === "mouse" && m.what === "down 0") && keyLog().length >= 2, "keys and button held", 5000);
+  srv.kill();
+  await srv.exited;
+  await until(() => since(n).some((m) => m.t === "mouse" && m.what === "up 0") && keyLog().filter((m) => m.up).length >= 2, "everything let go after the connection dropped", 15000);
+  const held = new Map();
+  for (const m of keyLog()) held.set(m.sc, !m.up);
+  assert.deepEqual([...held.values()].filter(Boolean), [], `keys still down: ${JSON.stringify(keyLog().map(short))}`);
+  await page.mouse.up();
+  await page.keyboard.up("KeyQ");
+  await page.keyboard.up("ShiftLeft");
+  srv = await server(port, origin, data);
+  win.kill();
+
+  // ---------------------------------------------------------------- 6. Banner
+  step("6. Banner");
+  const win2 = await window("banner");
+  await v.connect(id, key);
+  await v.live();
+  let banner;
+  await until(() => (banner = find("FarsightBanner").filter((b) => b.visible)).length === 1, "one visible banner");
+  console.log(JSON.stringify(banner));
+  assert.ok(banner[0].topmost, "the banner is topmost");
+  assert.ok(banner[0].children.some((c) => c.text.includes(OPERATOR)), "the banner names the operator");
+  // On top of the test window, in the picture too.
+  const [bl, bt, br, bb] = banner[0].rect;
+  const [inBanner] = await pixels(page, [[(bl + br) >> 1, bt + 2]]);
+  assert.ok(!(inBanner[0] > 200 && inBanner[1] < 60) && !(inBanner[1] > 200 && inBanner[0] < 60), `the picture shows the banner over the test window: ${inBanner}`);
+  const button = banner[0].children.find((c) => c.id === 202);
+  assert.equal(button.text, "Disconnect");
+  testwin("click", String((button.rect[0] + button.rect[2]) >> 1), String((button.rect[1] + button.rect[3]) >> 1));
+  await v.stateIs("ended");
+  await until(() => find("FarsightBanner").every((b) => !b.visible), "the banner to go");
+
+  await v.connect(id, key);
+  await v.live();
+  const ui = await until(() => rolePid("ui"), "the ui process");
+  ps(`Stop-Process -Id ${ui} -Force`);
+  await until(async () => (await v.state()) !== "live", "the session to end when ui is killed");
+  console.log(`after killing ui the viewer shows: ${await v.state()}`);
+  win2.kill();
+
+  // ---------------------------------------------------------------- 7. Clipboard and files
+  step("7. Clipboard and files");
+  ps("Set-Clipboard -Value 'copied before the session'");
+  await v.connect(id, key);
+  await v.live();
+  await sleep(1500);
+  await page.click("#v-clip");
+  assert.equal(await page.inputValue("#v-clip-remote"), "", "clipboard text from before the session was sent");
+  ps("Set-Clipboard -Value 'from the machine'");
+  await page.waitForFunction(() => document.getElementById("v-clip-remote").value === "from the machine", null, { timeout: 10000 });
+  await page.fill("#v-clip-local", "from the operator");
+  await page.click("#v-clip-send");
+  await until(() => ps("Get-Clipboard") === "from the operator", "the operator's text on the machine's clipboard");
+  await sleep(1500);
+  assert.equal(await page.inputValue("#v-clip-remote"), "from the machine", "the operator's text came back as an echo");
+  ps(
+    "Add-Type -AssemblyName System.Windows.Forms; $d = [Windows.Forms.DataObject]::new(); $d.SetText('a password'); " +
+      "$d.SetData('ExcludeClipboardContentFromMonitorProcessing', [IO.MemoryStream]::new([byte[]](0,0,0,0))); [Windows.Forms.Clipboard]::SetDataObject($d, $true)",
+  );
+  await sleep(2000);
+  assert.equal(await page.inputValue("#v-clip-remote"), "from the machine", "text marked as excluded was sent");
+  ps("Set-Clipboard -Value 'after the excluded text'");
+  await page.waitForFunction(() => document.getElementById("v-clip-remote").value === "after the excluded text", null, { timeout: 10000 });
+  await page.keyboard.press("Escape");
+
+  const downloads = ps("(New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path");
+  const inbox = join(downloads, "Farsight");
+  const files = [
+    ["report.txt", "first"], ["report.txt", "second"], ["CON", "con"], ["nul.txt", "nul"], ["photo\u202Egpj.exe", "rlo"],
+    ["file.txt:Zone.Identifier", "ads"], ["what?<>|\"*.txt", "chars"], ["trailing. . .", "dots"],
+  ];
+  for (const [i, [name, body]] of files.entries()) {
+    await page.setInputFiles("#v-file-input", [{ name, mimeType: "application/octet-stream", buffer: Buffer.from(body) }]);
+    await page.waitForFunction((k) => document.querySelectorAll("#v-transfers-list li[data-state='done']").length >= k, i + 1, { timeout: 20000 });
+  }
+  const arrived = readdirSync(inbox).sort();
+  console.log(`${inbox}: ${JSON.stringify(arrived)}`);
+  assert.equal(readFileSync(join(inbox, "report.txt"), "utf8"), "first", "a duplicate name overwrote a file");
+  for (const want of ["_CON", "_nul.txt", "photogpj.exe", "file.txt_Zone.Identifier", "what______.txt", "trailing"]) assert.ok(arrived.includes(want), `${want} missing`);
+  assert.equal(arrived.length, files.length);
+  assert.ok(arrived.some((f) => f !== "report.txt" && readFileSync(join(inbox, f), "utf8") === "second"));
+  const owner = ps(`Get-ChildItem '${inbox}' | ForEach-Object { (Get-Acl $_.FullName).Owner } | Sort-Object -Unique`);
+  const zone = ps(`Get-ChildItem '${inbox}' | ForEach-Object { (Get-Content -Raw -Stream Zone.Identifier $_.FullName) -match 'ZoneId=3' } | Sort-Object -Unique`);
+  console.log(`owners: ${owner}; marked as from the internet: ${zone}`);
+  assert.equal(owner.toLowerCase(), ps("[Security.Principal.WindowsIdentity]::GetCurrent().Name").toLowerCase());
+  assert.equal(zone, "True");
+  await v.disconnect();
+
+  if (measure) await measureAll(page, v, id, key);
+
+  // ---------------------------------------------------------------- 10. Service life (part)
+  step("10. Uninstall with a session open");
+  await v.connect(id, key);
+  await v.live();
+  r = run(EXE, ["uninstall"]);
+  console.log(`uninstall: exit ${r.code}: ${r.out}`);
+  assert.equal(r.code, 0);
+  await until(async () => (await v.state()) !== "live", "the session to end on uninstall");
+  assert.ok(!existsSync(INSTALLED), "the folder is left behind");
+  assert.notEqual(run("sc.exe", ["query", "Farsight"]).code, 0, "the service is left behind");
+  assert.notEqual(run("reg", ["query", uninstallKey]).code, 0, "the uninstall entry is left behind");
+  assert.notEqual(run("reg", ["query", "HKLM\\SYSTEM\\CurrentControlSet\\Services\\EventLog\\Application\\Farsight"]).code, 0, "the event source is left behind");
+  assert.notEqual(run("reg", ["query", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", "/v", "SoftwareSASGeneration"]).code, 0, "SoftwareSASGeneration is left behind");
+  assert.equal(rolePid("host") ?? rolePid("service") ?? rolePid("ui"), null, `processes are left behind: ${services()}`);
+
+  assert.deepEqual(errors, []);
+  await browser.close();
+}
+
+// Frame rate, delay and CPU with a moving test window, then with a still one.
+async function measureAll(page, v, id, key) {
+  step("13. Measurements");
+  await page.addInitScript(() => {
+    const draw = CanvasRenderingContext2D.prototype.drawImage;
+    window.drawn = [];
+    window.bytes = 0;
+    CanvasRenderingContext2D.prototype.drawImage = function (...args) {
+      const r = draw.apply(this, args);
+      if (this.canvas.id === "v-canvas" && args[0] instanceof VideoFrame) {
+        const px = this.getImageData(96, 304, 768, 1).data;
+        const bit = (i) => px[(i * 16 + 8) * 4 + 1] > 128;
+        let t = 0;
+        let ok = true;
+        for (let i = 0; i < 24; i++) {
+          if (bit(i)) t |= 1 << i;
+          ok &&= bit(i) !== bit(i + 24);
+        }
+        window.drawn.push(ok ? ((Date.now() & 0xffffff) - t + 0x1000000) % 0x1000000 : null);
+      }
+      return r;
+    };
+    const Chunk = window.EncodedVideoChunk;
+    window.EncodedVideoChunk = class extends Chunk {
+      constructor(init) {
+        super(init);
+        window.bytes += init.data.byteLength;
+      }
+    };
+  });
+  for (const mode of ["moving", ""]) {
+    const w = await window(`measure-${mode || "still"}`, mode);
+    await v.connect(id, key);
+    await v.live();
+    await sleep(3000);
+    const host = rolePid("host");
+    const cpu = () => Number(ps(`(Get-Process -Id ${host}).TotalProcessorTime.TotalMilliseconds`));
+    const c0 = cpu();
+    await page.evaluate(() => ((window.drawn = []), (window.bytes = 0)));
+    const seconds = 10;
+    await sleep(seconds * 1000);
+    const c1 = cpu();
+    const { drawn, bytes } = await page.evaluate(() => ({ drawn: window.drawn, bytes: window.bytes }));
+    const delays = drawn.filter((x) => x !== null).sort((a, b) => a - b);
+    const q = (f) => delays[Math.min(delays.length - 1, Math.floor(delays.length * f))];
+    console.log(
+      `${mode || "still"} window: ${(drawn.length / seconds).toFixed(1)} fps, host CPU ${((c1 - c0) / seconds / 10).toFixed(1)}% of one core, ` +
+        `${((bytes * 8) / 1000 / seconds).toFixed(0)} kbit/s` +
+        (mode ? `, capture to canvas median ${q(0.5)} ms, p95 ${q(0.95)} ms (${drawn.length - delays.length} unreadable)` : ""),
+    );
+    await v.disconnect();
+    w.kill();
+  }
+}
+
+try {
+  await test(process.argv[2] === "measure");
+  console.log(skipped.length ? `\nwindows: ok, with ${skipped.length} skipped` : "\nwindows: ok");
+  process.exit(0);
+} catch (e) {
+  for (const c of started) console.error(`--- ${c.label}\n${c.out}`);
+  console.error(e);
+  process.exit(1);
+}
