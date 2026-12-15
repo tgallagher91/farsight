@@ -15,7 +15,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -27,7 +27,8 @@ pub const TOKEN_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_TOKENS: usize = 100;
 const FAIL_WINDOW: Duration = Duration::from_secs(10 * 60);
 const MAX_FAILS_ADDR: usize = 5;
-const MAX_FAILS_ALL: usize = 30;
+/// Addresses with recent failed logins that are remembered.
+const MAX_ADDRS: usize = 10_000;
 
 type S = State<Arc<App>>;
 
@@ -112,30 +113,67 @@ async fn require_login(State(app): S, req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-/// Recent failed logins, in total and per address.
+/// Recent login attempts per address, an IPv6 address counted by its /48. There is no
+/// total limit, so nobody can lock the operator out from addresses of their own.
+// ponytail: someone with more than `MAX_ADDRS` IPv4 addresses or IPv6 /48s can push their
+// own blocked entries out of a full table and keep guessing. Only a long password stops
+// that. A full table is also scanned to make room; fine at this size.
 #[derive(Default)]
-pub struct Fails {
-    all: Vec<Instant>,
-    by_addr: HashMap<IpAddr, Vec<Instant>>,
+pub struct Fails(HashMap<IpAddr, Vec<Instant>>);
+
+/// The unit that is counted: an IPv4 address, or the /48 of an IPv6 one, the most that
+/// one customer usually gets.
+fn bucket(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(a) => IpAddr::V6(Ipv6Addr::from_bits(a.to_bits() & (u128::MAX << 80))),
+        v4 => v4,
+    }
 }
 
 impl Fails {
-    fn blocked(&mut self, ip: IpAddr, now: Instant) -> bool {
-        self.all.retain(|t| now.duration_since(*t) < FAIL_WINDOW);
-        self.by_addr.retain(|_, v| {
-            v.retain(|t| now.duration_since(*t) < FAIL_WINDOW);
-            !v.is_empty()
-        });
-        self.all.len() >= MAX_FAILS_ALL
-            || self
-                .by_addr
-                .get(&ip)
-                .is_some_and(|v| v.len() >= MAX_FAILS_ADDR)
+    /// Counts an attempt, or returns false if the address must wait. Counting before the
+    /// password is checked means parallel requests cannot all slip under the limit.
+    fn attempt(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let fresh = |t: &Instant| now.duration_since(*t) < FAIL_WINDOW;
+        let key = bucket(ip);
+        if !self.0.contains_key(&key) && self.0.len() >= MAX_ADDRS {
+            self.0.retain(|_, v| {
+                v.retain(fresh);
+                !v.is_empty()
+            });
+        }
+        if !self.0.contains_key(&key) && self.0.len() >= MAX_ADDRS {
+            // Fewest attempts first, then the oldest, so a flood of addresses that each try
+            // once does not clear a blocked one.
+            let evict = self
+                .0
+                .iter()
+                .min_by_key(|(_, v)| (v.len(), v.last().copied()))
+                .map(|(k, _)| *k);
+            if let Some(k) = evict {
+                self.0.remove(&k);
+            }
+        }
+        let v = self.0.entry(key).or_default();
+        v.retain(fresh);
+        if v.len() >= MAX_FAILS_ADDR {
+            return false;
+        }
+        v.push(now);
+        true
     }
 
-    fn record(&mut self, ip: IpAddr, now: Instant) {
-        self.all.push(now);
-        self.by_addr.entry(ip).or_default().push(now);
+    /// Takes back the attempt counted at `now`, because it succeeded.
+    fn forgive(&mut self, ip: IpAddr, now: Instant) {
+        let key = bucket(ip);
+        if let Some(v) = self.0.get_mut(&key) {
+            if let Some(i) = v.iter().position(|t| *t == now) {
+                v.remove(i);
+            }
+            if v.is_empty() {
+                self.0.remove(&key);
+            }
+        }
     }
 }
 
@@ -152,7 +190,7 @@ async fn login(
 ) -> Response {
     let ip = client_ip(&headers, peer);
     let now = Instant::now();
-    if app.hub().fails.blocked(ip, now) {
+    if !app.hub().fails.attempt(ip, now) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             [(header::RETRY_AFTER, "600")],
@@ -164,17 +202,20 @@ async fn login(
         .ct_eq(&Sha256::digest(app.cfg.password.as_bytes()))
         .into();
     if !ok {
-        app.hub().fails.record(ip, now);
         app.store.audit("login_failed", json!({ "addr": ip }));
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let session = new_token() + &new_token();
     {
         let mut hub = app.hub();
+        hub.fails.forgive(ip, now);
         hub.sessions.retain(|_, exp| *exp > now);
         hub.sessions.insert(session.clone(), now + SESSION_TTL);
     }
-    app.store.audit("login_ok", json!({ "addr": ip }));
+    app.store.audit(
+        "login_ok",
+        json!({ "operator": app.cfg.operator, "addr": ip }),
+    );
     let secure = if app.cfg.origin.starts_with("https:") {
         "; Secure"
     } else {
@@ -231,6 +272,7 @@ async fn remove_machine(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    let name = app.store.get(&id).map(|m| m.name);
     match app.store.remove(&id) {
         Ok(true) => {}
         Ok(false) => return StatusCode::NOT_FOUND.into_response(),
@@ -248,7 +290,12 @@ async fn remove_machine(
     }
     app.store.audit(
         "machine_removed",
-        json!({ "machine": id, "addr": client_ip(&headers, peer) }),
+        json!({
+            "operator": app.cfg.operator,
+            "machine": id,
+            "name": name,
+            "addr": client_ip(&headers, peer),
+        }),
     );
     StatusCode::NO_CONTENT.into_response()
 }
@@ -270,7 +317,7 @@ async fn enroll_token(
     }
     app.store.audit(
         "token_created",
-        json!({ "addr": client_ip(&headers, peer) }),
+        json!({ "operator": app.cfg.operator, "addr": client_ip(&headers, peer) }),
     );
     Json(json!({
         "command": format!("farsight.exe install --server {} --token {token}", app.cfg.origin),
@@ -287,4 +334,79 @@ struct AuditQuery {
 
 async fn audit(State(app): S, Query(q): Query<AuditQuery>) -> Json<Vec<serde_json::Value>> {
     Json(app.store.audit_tail(q.limit.unwrap_or(100).min(1000)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn attempts_count_per_address_and_per_ipv6_48() {
+        let mut f = Fails::default();
+        let t = Instant::now();
+        for _ in 0..MAX_FAILS_ADDR {
+            assert!(f.attempt(ip("203.0.113.1"), t));
+        }
+        assert!(!f.attempt(ip("203.0.113.1"), t));
+        assert!(
+            !f.attempt(ip("::ffff:203.0.113.1"), t),
+            "mapped is the same"
+        );
+        assert!(
+            f.attempt(ip("::ffff:203.0.113.2"), t),
+            "mapped are not one /48"
+        );
+        // No total: many blocked addresses do not block another.
+        for i in 0..100u32 {
+            for _ in 0..MAX_FAILS_ADDR {
+                f.attempt(IpAddr::from((0x0a00_0000 + i).to_be_bytes()), t);
+            }
+        }
+        assert!(f.attempt(ip("198.51.100.7"), t));
+
+        for i in 1..=MAX_FAILS_ADDR {
+            assert!(f.attempt(ip(&format!("2001:db8:5:{i}::1")), t));
+        }
+        assert!(!f.attempt(ip("2001:db8:5:ffff::1"), t));
+        assert!(f.attempt(ip("2001:db8:6::1"), t));
+
+        // A success does not count, and the window passes.
+        let later = t + Duration::from_secs(1);
+        assert!(f.attempt(ip("192.0.2.9"), later));
+        f.forgive(ip("192.0.2.9"), later);
+        assert!(!f.0.contains_key(&ip("192.0.2.9")));
+        assert!(f.attempt(ip("203.0.113.1"), t + FAIL_WINDOW));
+    }
+
+    #[test]
+    fn a_full_table_keeps_blocked_addresses_and_lets_new_ones_in() {
+        let mut f = Fails::default();
+        let t = Instant::now();
+        let blocked = ip("203.0.113.1");
+        for _ in 0..MAX_FAILS_ADDR {
+            f.attempt(blocked, t);
+        }
+        // A flood of one-try addresses evicts its own entries, never the blocked one.
+        for i in 0..MAX_ADDRS as u32 + 50 {
+            let a = IpAddr::from((0x0a00_0000 + i).to_be_bytes());
+            assert!(f.attempt(a, t + Duration::from_millis(1)));
+        }
+        assert_eq!(f.0.len(), MAX_ADDRS);
+        assert!(!f.attempt(blocked, t + Duration::from_millis(2)));
+
+        // Full of blocked addresses: a new one still gets in.
+        let mut f = Fails::default();
+        for i in 0..MAX_ADDRS as u32 {
+            let a = IpAddr::from((0x0a00_0000 + i).to_be_bytes());
+            for _ in 0..MAX_FAILS_ADDR {
+                f.attempt(a, t);
+            }
+        }
+        assert!(f.attempt(ip("198.51.100.7"), t));
+        assert!(f.0.len() <= MAX_ADDRS);
+    }
 }

@@ -66,6 +66,8 @@ pub struct Agent {
     pub conn: u64,
     /// JSON for the agent's control socket. Dropping this ends that connection.
     pub tx: mpsc::Sender<String>,
+    /// The name the agent gave. An assist agent's is unchecked.
+    pub name: String,
 }
 
 pub struct Active {

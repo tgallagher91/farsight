@@ -376,21 +376,45 @@ async fn failed_logins_are_limited() {
     assert_eq!(login_with(&s, PASSWORD).await.status, 429);
 
     // A different client behind a proxy on a private address is counted on its own.
-    let body = format!(r#"{{"password":"{PASSWORD}"}}"#);
-    let ok = http(
-        s.addr,
-        "POST",
-        "/api/login",
-        &[
-            ("Origin", ORIGIN),
-            ("Content-Type", "application/json"),
-            ("X-Forwarded-For", "9.9.9.9"),
-        ],
-        &body,
-    )
-    .await;
-    assert_eq!(ok.status, 200);
+    assert_eq!(login_from(&s, "9.9.9.9", PASSWORD).await, 200);
+
+    // No total limit: failures from many addresses do not keep the operator out.
+    for i in 0..10 {
+        for _ in 0..5 {
+            assert_eq!(
+                login_from(&s, &format!("198.51.100.{i}"), "nope nope").await,
+                401
+            );
+        }
+    }
+    // Good logins do not use up the limit.
+    for _ in 0..7 {
+        assert_eq!(login_from(&s, "203.0.113.5", PASSWORD).await, 200);
+    }
+
+    // An IPv6 client is counted by its /48.
+    for i in 1..=5 {
+        assert_eq!(
+            login_from(&s, &format!("2001:db8:0:{i}::1"), "nope nope").await,
+            401
+        );
+    }
+    assert_eq!(login_from(&s, "2001:db8:0:ffff::1", PASSWORD).await, 429);
+    assert_eq!(login_from(&s, "2001:db8:1::1", PASSWORD).await, 200);
     s.stop().await;
+}
+
+/// Logs in as a client behind a proxy on loopback, and returns the status.
+async fn login_from(s: &Srv, client: &str, password: &str) -> u16 {
+    let body = serde_json::json!({ "password": password }).to_string();
+    let headers = [
+        ("Origin", ORIGIN),
+        ("Content-Type", "application/json"),
+        ("X-Forwarded-For", client),
+    ];
+    http(s.addr, "POST", "/api/login", &headers, &body)
+        .await
+        .status
 }
 
 #[tokio::test]
@@ -575,24 +599,11 @@ async fn relay_copies_both_ways_and_passes_close_codes() {
     let mut v = viewer(&s, &cookie, &format!("machine={machine}")).await;
     let mut a = join(&s, &mut control).await;
     v.send(Message::Close(None)).await.unwrap();
+    // The end is logged before either side is told, so a viewer that has seen its socket
+    // close finds the entry, even while the agent has not answered the close yet.
+    close_code(&mut v).await;
+    let audit = api(&s, "GET", "/api/audit?limit=6", &cookie).await.json();
     assert_eq!(close_code(&mut a).await, Some(close::ENDED));
-
-    // The end is logged once both sockets are closed.
-    let mut audit = api(&s, "GET", "/api/audit?limit=6", &cookie).await.json();
-    for _ in 0..50 {
-        if audit
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|e| e["event"] == "session_end")
-            .count()
-            == 2
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        audit = api(&s, "GET", "/api/audit?limit=6", &cookie).await.json();
-    }
     let of = |event: &str| -> Vec<serde_json::Value> {
         audit
             .as_array()
@@ -602,18 +613,22 @@ async fn relay_copies_both_ways_and_passes_close_codes() {
             .cloned()
             .collect()
     };
-    assert!(
-        of("session_start")
-            .iter()
-            .all(|e| e["machine"] == machine && e["operator"] == "Op")
-    );
-    let codes: Vec<_> = of("session_end")
+    let connected = of("viewer_connected");
+    assert_eq!(connected.len(), 2, "{audit}");
+    assert!(connected.iter().all(|e| e["machine"] == machine
+        && e["name"] == "pc1"
+        && e["operator"] == "Op"
+        && e["addr"] == "127.0.0.1"));
+    let ends: Vec<_> = of("viewer_disconnected")
         .iter()
-        .map(|e| e["code"].clone())
+        .map(|e| (e["code"].clone(), e["by"].clone(), e["seconds"].is_u64()))
         .collect();
-    assert!(
-        codes.contains(&close::NOT_ALLOWED.into()) && codes.contains(&close::ENDED.into()),
-        "{codes:?}"
+    assert_eq!(
+        ends,
+        [
+            (close::ENDED.into(), "viewer".into(), true),
+            (close::NOT_ALLOWED.into(), "machine".into(), true)
+        ]
     );
     s.stop().await;
 }
@@ -742,8 +757,12 @@ async fn assist_numbers_are_unique_and_freed() {
     assert_eq!(next_binary(&mut a).await, [4]);
     let audit = api(&s, "GET", "/api/audit?limit=1", &cookie).await.json();
     assert_eq!(
-        (audit[0]["event"].clone(), audit[0]["machine"].clone()),
-        ("session_start".into(), "assist".into())
+        (
+            audit[0]["event"].clone(),
+            audit[0]["machine"].clone(),
+            audit[0]["name"].clone()
+        ),
+        ("viewer_connected".into(), "assist".into(), "pc".into())
     );
 
     drop(control);

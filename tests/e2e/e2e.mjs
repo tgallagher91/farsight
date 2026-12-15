@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, existsSync, readdirSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -70,13 +70,21 @@ async function server(port, origin) {
 }
 
 // A TCP proxy to `port`. Connections that open /ws/agent or /ws/relay/ (the agent's) get
-// `delay` ms added from agent to server, and that direction is limited to `kbps`.
-async function proxy(port, { delay = 0, kbps = 0 }) {
+// `delay` ms added from agent to server, and that direction is limited to `kbps`. With
+// `tap`, each WebSocket connection adds { path, down } to it, `down` being every chunk the
+// server sent on it.
+async function proxy(port, { delay = 0, kbps = 0, tap = null }) {
   const p = net.createServer((client) => {
     const up = net.connect(port, "127.0.0.1");
     client.once("data", (first) => {
-      const agent = /^GET \/ws\/(agent|relay\/)/.test(first.toString("latin1", 0, 32));
-      if (agent) shape(client, up, first, delay, kbps);
+      const head = first.toString("latin1", 0, 64);
+      if (tap && /^GET \/ws\//.test(head)) {
+        const c = { path: head.split(" ")[1], down: [] };
+        tap.push(c);
+        up.on("data", (d) => c.down.push(d));
+      }
+      const agent = /^GET \/ws\/(agent|relay\/)/.test(head);
+      if (agent && (delay || kbps)) shape(client, up, first, delay, kbps);
       else {
         up.write(first);
         client.pipe(up);
@@ -232,42 +240,99 @@ async function picture(page) {
   });
 }
 
-// The fake pattern: squares in the corners, grey elsewhere away from the moving bar.
-// The BT.709 matrix shows in red (BT.601 would decode it as 233). Blue arrives as about
-// 241: headless Chromium draws exact BT.709 blue (Y 32, Cb 240, Cr 118) as 243 itself.
+// Colour conversion as an encoder or a decoder might do it, with matrix [Kr, Kb].
+const MATRIX = { "BT.709": [0.2126, 0.0722], "BT.601": [0.299, 0.114] };
+function toYuv(rgb, [kr, kb], full) {
+  const [r, g, b] = rgb.map((v) => v / 255);
+  const y = kr * r + (1 - kr - kb) * g + kb * b;
+  const [pb, pr] = [(b - y) / (2 * (1 - kb)), (r - y) / (2 * (1 - kr))];
+  const yuv = full ? [255 * y, 128 + 255 * pb, 128 + 255 * pr] : [16 + 219 * y, 128 + 224 * pb, 128 + 224 * pr];
+  return yuv.map((v) => Math.min(255, Math.max(0, Math.round(v))));
+}
+function toRgb([Y, U, V], [kr, kb], full) {
+  const [y, pb, pr] = full ? [Y / 255, (U - 128) / 255, (V - 128) / 255] : [(Y - 16) / 219, (U - 128) / 224, (V - 128) / 224];
+  const r = y + 2 * (1 - kr) * pr;
+  const b = y + 2 * (1 - kb) * pb;
+  const g = (y - kr * r - kb * b) / (1 - kr - kb);
+  return [r, g, b].map((v) => Math.min(255, Math.max(0, Math.round(255 * v))));
+}
+// Every way to encode with one matrix and range and decode with another.
+const MISTAKES = [];
+for (const [em, ek] of Object.entries(MATRIX)) {
+  for (const ef of [false, true]) {
+    for (const [dm, dk] of Object.entries(MATRIX)) {
+      for (const df of [false, true]) {
+        if (em === dm && ef === df) continue;
+        const range = (f) => (f ? "full" : "limited");
+        MISTAKES.push([`${em} ${range(ef)} decoded as ${dm} ${range(df)}`, (rgb) => toRgb(toYuv(rgb, ek, ef), dk, df)]);
+      }
+    }
+  }
+}
+
+// The fake pattern's corners, grey, and mid tones along the bottom edge. Browsers round
+// differently (headless Chromium draws exact BT.709 blue as 243), so the picture is not
+// held to a fixed tolerance: summed over all patches, it must be nearer the true colours
+// than to what any matrix or range mistake would show. The mid tones carry the range
+// mistakes, which the saturated corners clip away.
 async function checkColours(page, w, h) {
   await page.waitForFunction(([w, h]) => {
     const c = document.getElementById("v-canvas");
     return c.width === w && c.height === h;
   }, [w, h], { timeout: 10000 });
   await sleep(500);
+  const mid = [[64, 64, 64], [192, 192, 192], [192, 64, 64], [64, 192, 192]];
   const want = [
     [32, 32, [255, 0, 0]],
     [w - 32, 32, [0, 255, 0]],
     [32, h - 32, [0, 0, 255]],
     [w - 32, h - 32, [255, 255, 255]],
     [w >> 1, 48, [128, 128, 128]],
+    ...mid.map((rgb, i) => [(w >> 1) - 96 + 64 * i, h - 32, rgb]),
   ];
   const got = await page.evaluate((want) => {
     const ctx = document.getElementById("v-canvas").getContext("2d");
     return want.map(([x, y]) => [...ctx.getImageData(x, y, 1, 1).data.slice(0, 3)]);
   }, want);
-  let worst = 0;
+  const sse = (predict) => want.reduce((n, [, , rgb], i) => n + predict(rgb).reduce((m, v, k) => m + (v - got[i][k]) ** 2, 0), 0);
+  const right = sse((rgb) => rgb);
+  const [name, nearest] = MISTAKES.map(([name, f]) => [name, sse(f)]).sort((a, b) => a[1] - b[1])[0];
+  const detail = `${w}x${h}: got ${got.map((c) => c.join(",")).join(" ")}; squared error ${right}, nearest mistake ${name} ${nearest}`;
+  assert.ok(right < nearest, `colours look like ${detail}`);
   want.forEach(([x, y, rgb], i) => {
-    const err = Math.max(...rgb.map((v, k) => Math.abs(v - got[i][k])));
-    worst = Math.max(worst, err);
-    assert.ok(err <= 16, `pixel (${x}, ${y}) of ${w}x${h}: want ${rgb}, got ${got[i]}`);
+    assert.ok(rgb.every((v, k) => Math.abs(v - got[i][k]) <= 40), `pixel (${x}, ${y}): want ${rgb}, ${detail}`);
   });
-  console.log(`colours ${w}x${h}: ${got.map((c) => c.join(",")).join(" ")} (largest error ${worst})`);
+  console.log(`colours ${detail}`);
+}
+
+// Counts VP9 keyframe starts in records of a w x h picture: width and height, the
+// capture time, then a profile 0 keyframe's first byte and the sync code (see vp9.rs).
+function keyframes(buf, w, h) {
+  const sync = Buffer.from([0x82, 0x49, 0x83, 0x42]);
+  let n = 0;
+  for (let i = buf.indexOf(sync, 8); i >= 0; i = buf.indexOf(sync, i + 1)) {
+    if (buf.readUInt16LE(i - 8) === w && buf.readUInt16LE(i - 6) === h) n++;
+  }
+  return n;
 }
 
 async function test() {
+  // Everything goes through a proxy that keeps what the server sends on each WebSocket.
   const port = await freePort();
-  const origin = `http://127.0.0.1:${port}`;
+  const tap = [];
+  const tapped = await proxy(port, { tap });
+  const origin = `http://127.0.0.1:${tapped.address().port}`;
   await server(port, origin);
   const browser = await chromium.launch();
   const ctx = await browser.newContext({ viewport: { width: 1600, height: 1000 } });
   await ctx.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+  // Lets the test reach the page's own viewer, to send what its hidden buttons would.
+  await ctx.route("**/viewer.js", async (route) => {
+    const body = await (await route.fetch()).text();
+    const hook = "    this.app = app;\n";
+    assert.ok(body.includes(hook));
+    await route.fulfill({ body: body.replace(hook, `${hook}    window.viewer = this;\n`), contentType: "text/javascript" });
+  });
   const page = await ctx.newPage();
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
@@ -374,7 +439,13 @@ async function test() {
   await page.keyboard.press("KeyA");
   await sleep(500);
   assert.deepEqual(inputLog(dirB), [], "view only sends no input");
+  await page.evaluate(() => document.getElementById("activity").replaceChildren());
   await v.disconnect();
+  // The console shows the end at once, in words, not at its next poll.
+  await page.waitForFunction(() => document.querySelector("#activity li .event")?.textContent === "Viewer disconnected", null, { timeout: 3000 });
+  const ended = await page.textContent("#activity li .details");
+  // The agent closes in reply to the viewer's goodbye, so either close can reach the server first.
+  assert.match(ended, /^\S.* was connected to fake from 127\.0\.0\.1 for \d+ s\. The (viewer|machine) closed it/, ended);
 
   // A page changed to ignore the scope sends input anyway; the agent drops it.
   const ctx3 = await browser.newContext({ viewport: { width: 1600, height: 1000 } });
@@ -413,9 +484,25 @@ async function test() {
   await v.stateIs("not_allowed");
   await v.back();
 
-  // Assist: allow, view only and decline, each from its own person.
+  // Assist: allow, view only and decline, each from its own person. Nothing is captured
+  // before the answer. Input, clipboard and a file sent from the page's own session reach
+  // the machine with control, and are dropped by the agent in view only.
+  const force = () => page.evaluate(() => {
+    const v = window.viewer;
+    v.send({ t: "key", code: "KeyQ", down: true });
+    v.send({ t: "key", code: "KeyQ", down: false });
+    v.send({ t: "clipboard", text: "forced clipboard" });
+    v.send({ t: "file_begin", id: 77, name: "forced.txt", size: 5 });
+    v.sendRecord(new Uint8Array([2, 77, 0, 0, 0, ...new TextEncoder().encode("hello")]));
+    v.send({ t: "file_end", id: 77, sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824" });
+  });
   for (const answer of ["control", "view", "decline"]) {
-    const a = start(`assist ${answer}`, `${BIN}/farsight`, ["fake-agent", "--assist", origin], { FARSIGHT_FAKE_ANSWER: answer });
+    const dir = mkdtempSync(join(tmp, `assist-${answer}-`));
+    const a = start(`assist ${answer}`, `${BIN}/farsight`, ["fake-agent", "--assist", origin], {
+      FARSIGHT_FAKE_ANSWER: answer,
+      FARSIGHT_FAKE_LOG: join(dir, "input.jsonl"),
+      FARSIGHT_FAKE_FILES: join(dir, "files"),
+    });
     const code = await until(() => a.out.match(/^\d{4} \d{3} \d{3}$/m)?.[0], "an assist code");
     await v.assist(code);
     if (answer === "decline") {
@@ -424,10 +511,45 @@ async function test() {
     } else {
       await v.live();
       assert.equal(await page.isHidden("#v-keys"), answer === "view");
+      await force();
+      if (answer === "control") {
+        await until(() => inputLog(dir).some((m) => m.code === "KeyQ") && a.log.includes("fake ui: clipboard received") && existsSync(join(dir, "files", "forced.txt")), "forced messages at the machine");
+        assert.equal(readFileSync(join(dir, "files", "forced.txt"), "utf8"), "hello");
+      } else {
+        await sleep(1000);
+        assert.deepEqual(inputLog(dir), [], "view only drops input");
+        assert.ok(!a.log.includes("fake ui: clipboard received"), "view only drops clipboard");
+        const files = join(dir, "files");
+        assert.ok(!existsSync(files) || readdirSync(files).length === 0, "view only drops files");
+      }
       await v.disconnect();
     }
     a.kill();
+    await a.exited;
+    const asked = a.log.indexOf("fake ui: answered");
+    const captured = a.log.indexOf("fake screen: capture started");
+    assert.ok(asked >= 0, a.log);
+    if (answer === "decline") assert.equal(captured, -1, "declined, yet the screen was captured");
+    else assert.ok(captured > asked, "captured before the person answered");
   }
+
+  // What crossed the relay is unreadable. Clients mask what they send, so only the
+  // server's side is searched; on the viewer and relay sockets together it carries both
+  // directions of every session.
+  const joined = (c) => Buffer.concat(c.down);
+  const relayed = tap.filter((c) => /^\/ws\/(view|relay\/)/.test(c.path));
+  assert.ok(relayed.length >= 10, `${relayed.length} relay sockets tapped`);
+  const toAgent = relayed.filter((c) => c.path.startsWith("/ws/relay/")).reduce((n, c) => n + joined(c).length, 0);
+  assert.ok(toAgent > data.length, `only ${toAgent} bytes to agents`);
+  const plain = ["from the operator", "forced clipboard", '{"t":"ready"', '{"t":"mouse"', '{"t":"clipboard"', '"file_begin"', "report.bin"];
+  for (const c of relayed) {
+    const buf = joined(c);
+    assert.doesNotMatch(buf.toString("latin1", 0, 1024), /sec-websocket-extensions/i, "compressed frames would hide plaintext");
+    for (const p of plain) assert.equal(buf.indexOf(p), -1, `${JSON.stringify(p)} readable on ${c.path}`);
+    assert.equal(keyframes(buf, 1280, 720) + keyframes(buf, 1001, 601), 0, `a VP9 keyframe readable on ${c.path}`);
+  }
+  // The same search finds plaintext where there is some: the agent's control socket.
+  assert.ok(tap.some((c) => c.path === "/ws/agent" && joined(c).indexOf('{"t":"connect"') >= 0), "the tap sees plaintext");
 
   assert.deepEqual(errors, []);
   await browser.close();

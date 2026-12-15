@@ -70,6 +70,10 @@ Your proxy must:
 - Put the client's address last in `X-Forwarded-For`. The server reads it only when the proxy connects from a loopback or private address, and uses it for the login rate limit and the audit log.
 - Allow idle WebSockets for at least 60 seconds and messages of 4 MiB. The server pings every 20 seconds.
 
+The login rate limit counts each IPv4 address and each IPv6 /48: after 5 wrong passwords in 10 minutes, that address must wait until the oldest is 10 minutes old. It slows guessing but does not replace a good password, because someone with very many addresses can get around it. Use a long random one.
+
+If every client looks like one address to the server, they share one count, and anyone who keeps sending wrong passwords keeps everyone out, the operator included. This happens when a proxy does not add the client's address, when the server sees the proxy at a public address, or when operators and the sender are behind one NAT.
+
 ## Back up
 
 All state is in the `data` volume: `machines.json` and `audit.jsonl`. `machines.json` is replaced atomically, so a copy taken while the server runs is consistent.
@@ -112,16 +116,26 @@ Edit `.env`, then run `docker compose up -d`.
 
 ## Try it on one computer
 
-Use a `localhost` name and high ports in `.env`:
+This runs only the server, on `http://localhost:8080`, without Caddy, and only this computer can reach it. Browsers allow the viewer on `localhost` without HTTPS. Use it on a Windows computer with Docker Desktop, so that the agent can run there too.
+
+In `deploy`, create `compose.override.yml`:
+
+```yaml
+services:
+  server:
+    ports: ["127.0.0.1:8080:8080"]
+```
+
+and set these in `.env`:
 
 ```
-FARSIGHT_ORIGIN=https://localhost:8443
+FARSIGHT_ORIGIN=http://localhost:8080
 FARSIGHT_HOST=localhost
 FARSIGHT_ADMIN_PASSWORD=choose a password
-FARSIGHT_HTTP_PORT=8080
-FARSIGHT_HTTPS_PORT=8443
 ```
 
-Caddy makes its own certificate for `localhost`, so a browser warns and `curl` needs `-k`. Caddy also logs that it could not install its root certificate; that is expected in a container. Open `https://localhost:8443/` directly, because the redirect from port 8080 points at port 443.
+Start it with `docker compose up -d --build server`. Open `http://localhost:8080/`, not `http://127.0.0.1:8080/`: the server accepts only the origin in `FARSIGHT_ORIGIN`. Enrol the agent on the same computer with `farsight.exe install --server http://localhost:8080 --token TOKEN`. The agent accepts `http://` only for this computer.
 
-Remove it with `docker compose down -v`. The `-v` deletes the machines and the audit log.
+Do not use Caddy with the name `localhost` for this. Caddy then signs its certificate with its own local certificate authority, which Windows does not trust, so the agent cannot connect unless that authority is added to the machine's trusted roots.
+
+Remove everything with `docker compose down -v` and delete `compose.override.yml`. The `-v` deletes the machines and the audit log.

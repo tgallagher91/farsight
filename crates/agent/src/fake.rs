@@ -2,8 +2,11 @@
 //!
 //! Screen: monitor 0 is 1280x720 at (0, 0), primary; monitor 1 is 1001x601 at (1280, 0).
 //! Each shows grey (128, 128, 128) with 64x64 squares in the corners: red top left, green
-//! top right, blue bottom left, white bottom right. A black bar 32 pixels wide moves
-//! 8 pixels a frame through the middle half of the rows, about 30 frames a second.
+//! top right, blue bottom left, white bottom right. Centred on the bottom edge, four more
+//! 64x64 squares in mid tones, from the left: (64, 64, 64), (192, 192, 192), (192, 64, 64)
+//! and (64, 192, 192). The corners clip, so only these show a wrong colour range. A black
+//! bar 32 pixels wide moves 8 pixels a frame through the middle half of the rows, about
+//! 30 frames a second. Creating a `Screen` writes `fake screen: capture started` to stderr.
 //! Across the top 16 rows from x = 96, 24 squares of 16x16 hold the capture time: Unix
 //! time in milliseconds modulo 2^24, least significant bit first, white for 1 and black
 //! for 0, so a test can measure the delay from capture to the decoded picture. The next
@@ -23,7 +26,8 @@
 //!   Windows; a new temporary directory if unset.
 //!
 //! The UI prints assist codes to stdout, sends any clipboard text it is given straight
-//! back as a clipboard change, and checks received files against their hash.
+//! back as a clipboard change and notes it on stderr without the text, and checks
+//! received files against their hash.
 
 use crate::platform::{Answer, CodeState, Frame, FromUi, Shape, ToUi, UiLink, Update};
 use farsight_proto::msg::{Monitor, Notice, ViewerToAgent, to_json};
@@ -35,6 +39,7 @@ const SIZES: [(u32, u32, i32); 2] = [(1280, 720, 0), (1001, 601, 1280)];
 const FRAME: Duration = Duration::from_micros(33_334);
 const SQUARE: u32 = 64;
 const BAR: u32 = 32;
+const MID_TONES: [[u8; 3]; 4] = [[64, 64, 64], [192, 192, 192], [192, 64, 64], [64, 192, 192]];
 
 fn monitors() -> Vec<Monitor> {
     SIZES
@@ -62,6 +67,9 @@ pub fn pixel(id: u32, n: u64, x: u32, y: u32) -> [u8; 3] {
         (_, true, true, _) => [0, 255, 0],
         (true, _, _, true) => [0, 0, 255],
         (_, true, _, true) => [255, 255, 255],
+        (_, _, _, true) if (w / 2 - 2 * SQUARE..w / 2 + 2 * SQUARE).contains(&x) => {
+            MID_TONES[((x + 2 * SQUARE - w / 2) / SQUARE) as usize]
+        }
         _ if (h / 4..h * 3 / 4).contains(&y) && (x + w - bar_x(w, n)) % w < BAR => [0, 0, 0],
         _ => [128, 128, 128],
     }
@@ -84,6 +92,8 @@ pub struct Screen {
 
 impl Screen {
     pub fn new() -> Self {
+        // Tests check that assist mode captures nothing before the person agrees.
+        eprintln!("fake screen: capture started");
         Screen {
             active: 0,
             n: 0,
@@ -327,6 +337,9 @@ fn ui_step(m: ToUi, files: &mut crate::files::Files) -> Vec<FromUi> {
             // The operator name is hostile text, as on Windows.
             let operator = crate::files::one_line(&operator, 64);
             eprintln!("fake ui: {operator} from {server} asks to connect");
+            // A person takes time, so a test can see that nothing happens before the answer.
+            std::thread::sleep(Duration::from_millis(300));
+            eprintln!("fake ui: answered");
             return vec![FromUi::Answer(answer)];
         }
         ToUi::SessionStarted { operator, control } => {
@@ -335,7 +348,10 @@ fn ui_step(m: ToUi, files: &mut crate::files::Files) -> Vec<FromUi> {
                 crate::files::one_line(&operator, 64)
             );
         }
-        ToUi::Clipboard(text) => return vec![FromUi::Clipboard(text)],
+        ToUi::Clipboard(text) => {
+            eprintln!("fake ui: clipboard received");
+            return vec![FromUi::Clipboard(text)];
+        }
         other => {
             if other == ToUi::SessionEnded {
                 eprintln!("fake ui: session ended");
