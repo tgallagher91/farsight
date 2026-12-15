@@ -222,7 +222,12 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = match parse(&args) {
         Ok(cmd) => cmd,
-        Err(e) => die(2, &format!("{e}\n\n{USAGE}")),
+        Err(e) => {
+            // Without a console the message would vanish, as it did from cmd and PowerShell.
+            #[cfg(windows)]
+            win::attach_console();
+            die(2, &format!("{e}\n\n{USAGE}"))
+        }
     };
     #[cfg(windows)]
     if !matches!(cmd, Cmd::Assist | Cmd::Service | Cmd::Host | Cmd::Ui) {
