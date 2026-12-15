@@ -1,11 +1,177 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Farsight</title>
-<p id="status">Farsight viewer: not built yet.</p>
-<script type="module">
-  import init, { version } from "./pkg/farsight_proto.js";
-  await init();
-  document.getElementById("status").textContent = `Farsight viewer, protocol ${version()}`;
-</script>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<p id="boot" class="boot" role="status">Loading Farsight…</p>
+<noscript><p class="boot">Farsight needs JavaScript and WebAssembly. Turn them on for this site and reload.</p></noscript>
+
+<main id="signin" class="signin" hidden>
+  <form id="signin-form" method="post" novalidate>
+    <h1>Farsight</h1>
+    <p class="muted">Sign in to this server.</p>
+    <input class="sr-only" type="text" name="username" value="operator" autocomplete="username" readonly tabindex="-1" aria-hidden="true">
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required>
+    <p id="signin-error" class="error" role="alert"></p>
+    <button type="submit" class="primary">Sign in</button>
+  </form>
+</main>
+
+<div id="console" hidden>
+  <header class="topbar">
+    <span class="brand">Farsight</span>
+    <span id="operator" class="muted"></span>
+    <button id="signout" type="button" class="quiet">Sign out</button>
+  </header>
+  <main class="page">
+    <section aria-labelledby="machines-h">
+      <div class="head">
+        <h2 id="machines-h">Machines</h2>
+        <div class="head-actions">
+          <button id="assist-open" type="button">Enter assist code</button>
+          <button id="enroll-open" type="button" class="primary">Add machine</button>
+        </div>
+      </div>
+      <label for="filter" class="sr-only">Filter machines</label>
+      <input id="filter" type="search" placeholder="Filter by name, system or version" autocomplete="off" spellcheck="false">
+      <p id="machines-status" class="muted status" role="status"></p>
+      <ul id="machines" class="rows" aria-labelledby="machines-h"></ul>
+    </section>
+    <section aria-labelledby="activity-h">
+      <h2 id="activity-h">Recent activity</h2>
+      <p id="activity-status" class="muted status" role="status"></p>
+      <ol id="activity" class="log"></ol>
+    </section>
+  </main>
+</div>
+
+<dialog id="key-dialog" aria-labelledby="key-h">
+  <form method="dialog" id="key-form" novalidate>
+    <h2 id="key-h">Connect to <span id="key-name"></span></h2>
+    <input id="key-user" class="sr-only" type="text" name="username" autocomplete="username" readonly tabindex="-1" aria-hidden="true">
+    <label for="key-input">Access key</label>
+    <input id="key-input" name="password" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="characters" aria-describedby="key-help">
+    <p id="key-help" class="hint">The key shown when Farsight was installed on the machine. Spaces, dashes and case do not matter. It is checked by the machine and never sent to this server.</p>
+    <label class="check"><input id="key-remember" type="checkbox"> Remember on this browser</label>
+    <p class="hint">Stores the key unencrypted in this browser's local storage, where anyone using this browser profile can read it. You can forget it from the machine list.</p>
+    <p id="key-error" class="error" role="alert"></p>
+    <div class="buttons">
+      <button type="button" value="cancel" class="quiet" data-close>Cancel</button>
+      <button type="submit" class="primary">Connect</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="assist-dialog" aria-labelledby="assist-h">
+  <form method="dialog" id="assist-form" novalidate>
+    <h2 id="assist-h">Enter assist code</h2>
+    <label for="assist-input">Code from the person's screen</label>
+    <input id="assist-input" type="text" inputmode="numeric" autocomplete="off" data-1p-ignore data-lpignore="true" spellcheck="false" placeholder="1234 567 890" aria-describedby="assist-help">
+    <p id="assist-help" class="hint">10 digits. Only the first 4 go to this server; the machine checks the other 6.</p>
+    <p id="assist-error" class="error" role="alert"></p>
+    <div class="buttons">
+      <button type="button" class="quiet" data-close>Cancel</button>
+      <button type="submit" class="primary">Connect</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="enroll-dialog" aria-labelledby="enroll-h">
+  <h2 id="enroll-h">Add a machine</h2>
+  <ol class="steps">
+    <li>
+      <p id="enroll-download"></p>
+    </li>
+    <li>
+      <p>On the machine, open PowerShell or Command Prompt as administrator and run:</p>
+      <pre><code id="enroll-command"></code></pre>
+      <div class="copy-row">
+        <button id="enroll-copy" type="button">Copy command</button>
+        <span id="enroll-copied" class="muted" role="status"></span>
+      </div>
+    </li>
+    <li><p>Keep the access key it prints. You need it to connect.</p></li>
+  </ol>
+  <p id="enroll-expiry" class="hint"></p>
+  <div class="buttons"><button type="button" class="primary" data-close>Done</button></div>
+</dialog>
+
+<dialog id="remove-dialog" aria-labelledby="remove-h">
+  <form method="dialog">
+    <h2 id="remove-h">Remove <span id="remove-name"></span>?</h2>
+    <p>The machine will no longer be able to connect to this server. To use it again, install Farsight on it with a new enrolment command.</p>
+    <p id="remove-error" class="error" role="alert"></p>
+    <div class="buttons">
+      <button type="button" class="quiet" data-close>Keep machine</button>
+      <button type="submit" id="remove-confirm" class="danger">Remove machine</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="viewer" class="viewer" hidden>
+  <div class="toolbar" role="toolbar" aria-label="Session">
+    <span class="v-title"><span id="v-name" class="v-name"></span> <span id="v-os" class="muted"></span></span>
+    <label id="v-monitor-wrap" class="v-monitor" hidden><span class="sr-only">Monitor</span><select id="v-monitor"></select></label>
+    <button id="v-fit" type="button">Actual size</button>
+    <button id="v-full" type="button">Full screen</button>
+    <button id="v-keys" type="button" popovertarget="v-keys-menu" data-scope="control">Send keys</button>
+    <div id="v-keys-menu" class="menu" popover aria-label="Send keys">
+      <button type="button" data-keys="cad">Ctrl+Alt+Del</button>
+      <button type="button" data-keys="MetaLeft">Windows key</button>
+      <button type="button" data-keys="AltLeft Tab">Alt+Tab</button>
+      <button type="button" data-keys="AltLeft F4">Alt+F4</button>
+      <button type="button" data-keys="ControlLeft ShiftLeft Escape">Ctrl+Shift+Esc</button>
+      <button type="button" data-keys="PrintScreen">Print Screen</button>
+    </div>
+    <button id="v-clip" type="button" popovertarget="v-clip-panel" data-scope="clipboard">Clipboard</button>
+    <div id="v-clip-panel" class="panel" popover aria-labelledby="v-clip-h">
+      <h2 id="v-clip-h">Clipboard</h2>
+      <label for="v-clip-remote">On the machine</label>
+      <textarea id="v-clip-remote" rows="3" readonly></textarea>
+      <div class="buttons"><button id="v-clip-copy" type="button">Copy to this computer</button></div>
+      <label for="v-clip-local">Text to put on the machine's clipboard</label>
+      <textarea id="v-clip-local" rows="3" spellcheck="false"></textarea>
+      <p id="v-clip-status" class="hint" role="status">Ctrl+V in the session also sends this computer's clipboard first.</p>
+      <div class="buttons"><button id="v-clip-send" type="button" class="primary">Send to machine</button></div>
+    </div>
+    <button id="v-files" type="button" data-scope="files">Send files</button>
+    <input id="v-file-input" type="file" multiple hidden>
+    <span id="v-stats" class="stats" title="Frames per second, video bitrate, and delay above the lowest seen in this session"></span>
+    <button id="v-disconnect" type="button" class="danger-quiet">Disconnect</button>
+  </div>
+  <div id="v-notice" class="notice" role="status" hidden>
+    <span id="v-notice-text"></span>
+    <button id="v-notice-close" type="button" class="quiet">Dismiss</button>
+  </div>
+  <div id="v-stage" class="stage">
+    <canvas id="v-canvas" width="0" height="0" role="img" aria-label="Screen of the machine"></canvas>
+    <img id="v-pointer" class="pointer" alt="" hidden>
+    <textarea id="v-keyboard" class="kbd-sink" aria-label="Keyboard input for the machine. Press Ctrl+Alt+Home to move to the toolbar." autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+    <p class="kbd-hint" aria-hidden="true">Keys go to the machine. Ctrl+Alt+Home moves to the toolbar.</p>
+    <div id="v-state" class="state" role="status">
+      <div class="state-box">
+        <p id="v-state-title" class="state-title"></p>
+        <p id="v-state-detail" class="state-detail"></p>
+        <div id="v-state-actions" class="buttons"></div>
+      </div>
+    </div>
+    <div id="v-drop" class="drop" hidden><p>Drop files to send them to the machine's Downloads\Farsight folder</p></div>
+  </div>
+  <section id="v-transfers" class="transfers" aria-labelledby="v-transfers-h" hidden>
+    <div class="transfers-head">
+      <h2 id="v-transfers-h">Files</h2>
+      <button id="v-transfers-clear" type="button" class="quiet">Clear finished</button>
+    </div>
+    <ul id="v-transfers-list"></ul>
+  </section>
+</div>
+</body>
 </html>

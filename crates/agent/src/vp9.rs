@@ -40,7 +40,9 @@ impl Encoder {
         if !(1..=16384).contains(&width) || !(1..=16384).contains(&height) {
             return Err(format!("unsupported size {width}x{height}"));
         }
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8)) as u32;
+        // Half the cores at most, so the person at the machine keeps the rest.
+        let threads =
+            std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 8)) as u32;
         // SAFETY: both structs are plain C data for which all-zero is valid; libvpx fills them.
         let (mut cfg, mut ctx): (sys::vpx_codec_enc_cfg_t, Box<sys::vpx_codec_ctx_t>) =
             unsafe { (std::mem::zeroed(), Box::new(std::mem::zeroed())) };
@@ -87,6 +89,9 @@ impl Encoder {
             (sys::VP9E_SET_ROW_MT, 1),
             (sys::VP9E_SET_TILE_COLUMNS, threads.ilog2() as c_int),
             (sys::VP8E_SET_STATIC_THRESHOLD, 1),
+            // Signalled in the bitstream so the browser does not guess the matrix.
+            (sys::VP9E_SET_COLOR_SPACE, sys::VPX_CS_BT_709 as c_int),
+            (sys::VP9E_SET_COLOR_RANGE, sys::VPX_CR_STUDIO_RANGE as c_int),
         ];
         for (id, value) in controls {
             // SAFETY: every id here takes an int argument.
@@ -177,7 +182,6 @@ impl Encoder {
         Ok(packets)
     }
 
-    #[allow(dead_code, reason = "the session loop will call it")]
     pub fn set_bitrate(&mut self, kbps: u32) -> Result<(), String> {
         self.cfg.rc_target_bitrate = kbps;
         // SAFETY: the context is initialised and libvpx copies the config.
@@ -270,6 +274,17 @@ mod tests {
             low * 3 < high,
             "bytes at 2000 kbps {high}, at 200 kbps {low}"
         );
+    }
+
+    #[test]
+    fn keyframes_signal_bt709_limited_range() {
+        let mut enc = Encoder::new(64, 64, 300).unwrap();
+        let [y, u, v] = test_frame(64, 64, 0);
+        let packets = enc.encode(&y, &u, &v, 0, false).unwrap();
+        let d = &packets[0].data;
+        // Profile 0 shown keyframe, the sync code, then colour space (3 bits) and range (1 bit).
+        assert_eq!(&d[..4], &[0x82, 0x49, 0x83, 0x42]);
+        assert_eq!(d[4] >> 4, 0b0100, "BT.709 is 2, studio range is 0");
     }
 
     #[test]

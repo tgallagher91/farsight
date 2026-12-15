@@ -14,6 +14,7 @@ You need only Docker and bash. Never install a toolchain on the host.
 ./x agent    # dist/farsight.exe
 ./x server   # dist/farsight-server
 ./x web      # web/pkg
+./x e2e      # server, test-pattern agent and web page in headless Chromium, on Linux
 ./x all      # everything; run this before you open a pull request
 ./x cargo ARGS...
 ```

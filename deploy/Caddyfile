@@ -1,0 +1,5 @@
+# Caddy gets and renews the certificate for this name. Browsers and agents connect here.
+# WebSockets pass through reverse_proxy with no extra settings.
+{$FARSIGHT_HOST} {
+	reverse_proxy server:8080
+}

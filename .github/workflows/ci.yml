@@ -30,6 +30,7 @@ jobs:
       - run: ./x agent
       - run: ./x server
       - run: ./x web
+      - run: ./x e2e
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: farsight-windows-x64

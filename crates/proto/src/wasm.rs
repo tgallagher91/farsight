@@ -11,6 +11,7 @@
 //! s.ready                           // true once the agent proved it knows the password
 //! s.seal(plaintext)                 // a record to send
 //! s.open(record)                    // the plaintext of a received record
+//! const h = new Sha256(); h.update(bytes); h.finishHex()  // streaming file hash
 //! ```
 
 use crate::{Mode, Opener, Password, Sealer, ViewerConfirm, ViewerStart, keys};
@@ -139,4 +140,30 @@ impl Session {
 
 fn not_ready() -> JsError {
     JsError::new("the session is not ready")
+}
+
+/// SHA-256 over data given in pieces, for `file_end`: WebCrypto only hashes a whole buffer.
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct Sha256(sha2::Sha256);
+
+#[wasm_bindgen]
+impl Sha256 {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Sha256 {
+        Sha256::default()
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        sha2::Digest::update(&mut self.0, data);
+    }
+
+    /// The hash in lowercase hex. Resets the hasher.
+    #[wasm_bindgen(js_name = finishHex)]
+    pub fn finish_hex(&mut self) -> String {
+        sha2::Digest::finalize_reset(&mut self.0)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
 }

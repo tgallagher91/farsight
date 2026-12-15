@@ -1,0 +1,4 @@
+*
+!dist/farsight-server
+!web
+web/test

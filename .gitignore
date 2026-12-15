@@ -1,3 +1,4 @@
 /target
 /dist
 /web/pkg
+/tests/e2e/node_modules
