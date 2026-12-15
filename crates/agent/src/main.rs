@@ -1,4 +1,15 @@
+// The modules are stubs until the parts are built; remove this when main uses them.
+#![allow(dead_code, unused_imports)]
+
+mod config;
+#[cfg(not(windows))]
+mod fake;
+mod net;
+mod platform;
+mod session;
 mod vp9;
+#[cfg(windows)]
+mod win;
 
 use std::time::{Duration, Instant};
 
