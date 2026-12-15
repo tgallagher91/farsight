@@ -676,11 +676,20 @@ async function test(measure) {
       await until(() => desktop() !== "Default", "the lock screen", 10000);
       await until(async () => !(await quadrantsShown(page)), "the picture of the lock screen", 10000);
       await sleep(2000);
+      // A coarse digest of the picture, to tell whether the screen reacted.
+      const digest = async () => (await pixels(page, [...Array(48).keys()].map((i) => [(i % 8) * 128 + 64, Math.floor(i / 8) * 128 + 64]))).map((p) => (p[0] + p[1] + p[2]) >> 6).join("");
       for (let attempt = 1; ; attempt++) {
+        const locked = await digest();
         await page.click("#v-keys");
         await page.click("#v-keys-menu [data-keys=cad]");
         await sleep(5000);
-        await typeKeys(page, pw);
+        const afterCad = await digest();
+        // The second attempt types the password as text, the others as keys.
+        if (attempt === 2) await page.keyboard.insertText(pw);
+        else await typeKeys(page, pw);
+        await sleep(1000);
+        const typed = await digest();
+        console.log(`lock screen, attempt ${attempt}: picture ${locked} locked, ${afterCad === locked ? "unchanged" : afterCad} after Ctrl+Alt+Del, ${typed === afterCad ? "unchanged" : typed} after typing`);
         await page.keyboard.press("Enter");
         const unlocked = await until(() => desktop() === "Default", "", 15000).then(() => true, () => false);
         console.log(`lock screen, attempt ${attempt}: ${unlocked ? "unlocked" : `still locked, input desktop ${desktop()}`}`);
