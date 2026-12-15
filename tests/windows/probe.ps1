@@ -47,7 +47,10 @@ Get-Process explorer, winlogon, LogonUI, dwm, Runner.Listener, Runner.Worker, pr
     Format-Table Name, Id, SessionId -AutoSize | Out-String
 'Job process ancestry:'
 $p = Get-CimInstance Win32_Process -Filter "ProcessId=$PID"
-while ($p) {
+# A parent id can be reused by a later process, so stop at a repeat.
+$seen = @{}
+while ($p -and -not $seen[$p.ProcessId]) {
+    $seen[$p.ProcessId] = 1
     $owner = Invoke-CimMethod -InputObject $p -MethodName GetOwner -ErrorAction SilentlyContinue
     '  {0} ({1}) session {2} as {3}\{4}' -f $p.Name, $p.ProcessId, $p.SessionId, $owner.Domain, $owner.User
     $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ParentProcessId)" -ErrorAction SilentlyContinue
