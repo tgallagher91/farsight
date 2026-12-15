@@ -161,6 +161,7 @@ These come from Microsoft's documentation and from reading how existing tools be
 - The host starts the `ui` process with the user's token from `WTSQueryUserToken`, and talks to it over inherited anonymous pipes. There is no named pipe to squat on or to secure. The host treats what `ui` sends as untrusted.
 - Handles cannot be inherited across sessions. Ctrl+Alt+Del therefore uses a named event that only SYSTEM may open, and the service calls `SendSAS`. The event carries no data.
 - SYSTEM processes never open a path supplied by a viewer or a user.
+- `farsight.exe` loads DLLs from System32 only, because the assist exe runs from a downloads folder. Its load configuration sets `DependentLoadFlags` for its own imports, imports whose own imports are not KnownDLLs are delay loaded, and `main` calls `SetDefaultDllDirectories` before they load.
 
 **Capture**
 
@@ -208,7 +209,7 @@ The server is one Linux binary in a small container image, run with Docker Compo
 
 - `proto`, `server` and the session logic: unit tests on Linux.
 - End to end on Linux: server, agent with a test pattern, and headless Chromium. It decodes real frames and checks the input the agent receives.
-- End to end on Windows: GitHub Actions runners, with the real capture, input, service and secure-desktop paths.
+- End to end on Windows: GitHub Actions runners, with the real capture, input, service and secure-desktop paths, in `tests/windows`.
 
 ## Build order
 
