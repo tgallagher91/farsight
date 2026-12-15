@@ -140,7 +140,7 @@ async fn serve_agent(app: Arc<App>, mut ws: WebSocket, addr: IpAddr, permit: Own
         Err(_) => return,
     };
     // The machine id, or `None` for an assist agent that still needs a number.
-    let machine = match reply {
+    let (machine, name) = match reply {
         Ok(x) => x,
         Err(e) => {
             send_json(&mut ws, &e).await;
@@ -166,7 +166,7 @@ async fn serve_agent(app: Arc<App>, mut ws: WebSocket, addr: IpAddr, permit: Own
         key.map(|key| {
             hub.conns += 1;
             let conn = hub.conns;
-            hub.agents.insert(key.clone(), Agent { conn, tx });
+            hub.agents.insert(key.clone(), Agent { conn, tx, name });
             (key, conn)
         })
     };
@@ -202,10 +202,10 @@ fn admit(
     nonce: &[u8; 32],
     addr: IpAddr,
     msg: AgentToServer,
-) -> Result<Option<String>, ServerToAgent> {
+) -> Result<(Option<String>, String), ServerToAgent> {
     let origin = &app.cfg.origin;
     match msg {
-        AgentToServer::Assist { .. } => Ok(None),
+        AgentToServer::Assist { name, .. } => Ok((None, name)),
         AgentToServer::Enroll {
             token,
             public_key,
@@ -228,7 +228,7 @@ fn admit(
             let id = new_token();
             let m = Machine {
                 id: id.clone(),
-                name,
+                name: name.clone(),
                 os,
                 version,
                 public_key: hex(&public_key),
@@ -239,9 +239,9 @@ fn admit(
             }
             app.store.audit(
                 "enroll",
-                json!({ "machine": id, "name": m.name, "addr": addr }),
+                json!({ "machine": id, "name": name, "addr": addr }),
             );
-            Ok(Some(id))
+            Ok((Some(id), name))
         }
         AgentToServer::Hello {
             machine,
@@ -259,7 +259,7 @@ fn admit(
                 ));
             }
             app.store.seen(&machine, Some((&name, &os, &version)));
-            Ok(Some(machine))
+            Ok((Some(machine), name))
         }
     }
 }
@@ -339,6 +339,7 @@ async fn serve_view(app: Arc<App>, mut viewer: WebSocket, q: Option<ViewQuery>, 
             None => Err(close::MACHINE_OFFLINE),
             Some(_) if hub.pending.len() >= MAX_PENDING => Err(close::NO_ANSWER),
             Some(agent) => {
+                let name = agent.name.clone();
                 let connect = to_json(&ServerToAgent::Connect {
                     session: session.clone(),
                     operator: app.cfg.operator.clone(),
@@ -346,16 +347,17 @@ async fn serve_view(app: Arc<App>, mut viewer: WebSocket, q: Option<ViewQuery>, 
                 match agent.tx.try_send(connect) {
                     Ok(()) => {
                         hub.pending.insert(session.clone(), tx);
-                        Ok(())
+                        Ok(name)
                     }
                     Err(_) => Err(close::NO_ANSWER),
                 }
             }
         }
     };
-    if let Err(code) = asked {
-        return close_socket(&mut viewer, code).await;
-    }
+    let name = match asked {
+        Ok(name) => name,
+        Err(code) => return close_socket(&mut viewer, code).await,
+    };
     let mut down = app.down.clone();
     let paired = tokio::select! {
         r = timeout(PAIR_TIMEOUT, rx) => r.ok().and_then(Result::ok),
@@ -380,21 +382,24 @@ async fn serve_view(app: Arc<App>, mut viewer: WebSocket, q: Option<ViewQuery>, 
     ) {
         let _ = old.kill.send(close::REPLACED);
     }
-    app.store.audit(
-        "session_start",
-        json!({ "operator": app.cfg.operator, "machine": label, "addr": addr }),
-    );
-    let code = relay_pair(viewer, agent, killed, app.down.clone()).await;
-    {
-        let mut hub = app.hub();
-        if hub.active.get(&key).is_some_and(|a| a.session == session) {
-            hub.active.remove(&key);
-        }
+    // The server sees only that the two ends are joined, not whether the handshake
+    // succeeds, so it logs the connection and leaves sessions to the agent's own log.
+    let fields =
+        json!({ "operator": app.cfg.operator, "machine": label, "name": name, "addr": addr });
+    app.store.audit("viewer_connected", fields.clone());
+    let started = Instant::now();
+    relay_pair(viewer, agent, killed, app.down.clone(), |code, by| {
+        let mut f = fields;
+        f["code"] = code.into();
+        f["by"] = by.into();
+        f["seconds"] = started.elapsed().as_secs().into();
+        app.store.audit("viewer_disconnected", f);
+    })
+    .await;
+    let mut hub = app.hub();
+    if hub.active.get(&key).is_some_and(|a| a.session == session) {
+        hub.active.remove(&key);
     }
-    app.store.audit(
-        "session_end",
-        json!({ "operator": app.cfg.operator, "machine": label, "addr": addr, "code": code }),
-    );
 }
 
 // --- relay ---
@@ -417,7 +422,11 @@ pub async fn relay(State(app): S, Path(session): Path<String>, ws: WebSocketUpgr
 /// Copies binary messages from `src` to `dst` and pings `dst`. Each message is written
 /// before the next is read, so at most one is held per direction. Returns the close code
 /// for both sides: a code in the 4000s from `src` passes through, anything else is `ENDED`.
-async fn forward(src: &mut SplitStream<WebSocket>, dst: &mut SplitSink<WebSocket, Message>) -> u16 {
+/// `Ok` means `src` closed or went silent, `Err` that `dst` did.
+async fn forward(
+    src: &mut SplitStream<WebSocket>,
+    dst: &mut SplitSink<WebSocket, Message>,
+) -> Result<u16, u16> {
     let mut tick = interval_at(Instant::now() + PING, PING);
     let mut heard = Instant::now();
     loop {
@@ -425,33 +434,42 @@ async fn forward(src: &mut SplitStream<WebSocket>, dst: &mut SplitSink<WebSocket
             m = src.next() => match m {
                 Some(Ok(Message::Binary(b))) => {
                     heard = Instant::now();
-                    if !send(dst, Message::Binary(b)).await { return close::ENDED }
+                    if !send(dst, Message::Binary(b)).await { return Err(close::ENDED) }
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => heard = Instant::now(),
-                Some(Ok(Message::Close(Some(f)))) if (4000..5000).contains(&f.code) => return f.code,
-                _ => return close::ENDED,
+                Some(Ok(Message::Close(Some(f)))) if (4000..5000).contains(&f.code) => return Ok(f.code),
+                _ => return Ok(close::ENDED),
             },
             _ = tick.tick() => {
-                if heard.elapsed() > SILENCE || !send(dst, Message::Ping(Default::default())).await { return close::ENDED }
+                if heard.elapsed() > SILENCE { return Ok(close::ENDED) }
+                if !send(dst, Message::Ping(Default::default())).await { return Err(close::ENDED) }
             }
         }
     }
 }
 
+/// Relays until one side closes, calls `ended` with the close code and who closed
+/// ("viewer", "machine" or "server"), and only then closes both sides.
 async fn relay_pair(
     viewer: WebSocket,
     agent: WebSocket,
     mut killed: oneshot::Receiver<u16>,
     mut down: watch::Receiver<bool>,
-) -> u16 {
+    ended: impl FnOnce(u16, &'static str),
+) {
     let (mut vs, mut vr) = viewer.split();
     let (mut a_s, mut ar) = agent.split();
-    let code = tokio::select! {
-        c = forward(&mut ar, &mut vs) => c,
-        c = forward(&mut vr, &mut a_s) => c,
-        c = &mut killed => c.unwrap_or(close::ENDED),
-        _ = shutdown(&mut down) => close::ENDED,
+    let side = |r: Result<u16, u16>, src, dst| r.map_or_else(|c| (c, dst), |c| (c, src));
+    let (code, by) = tokio::select! {
+        // A viewer that leaves says goodbye and closes at once, and the agent closes in
+        // reply; when both closes are waiting, the viewer's came first.
+        biased;
+        c = forward(&mut vr, &mut a_s) => side(c, "viewer", "machine"),
+        c = forward(&mut ar, &mut vs) => side(c, "machine", "viewer"),
+        c = &mut killed => (c.unwrap_or(close::ENDED), "server"),
+        _ = shutdown(&mut down) => (close::ENDED, "server"),
     };
+    ended(code, by);
     async fn finish(
         mut sink: SplitSink<WebSocket, Message>,
         mut stream: SplitStream<WebSocket>,
@@ -465,5 +483,4 @@ async fn relay_pair(
         .await;
     }
     tokio::join!(finish(vs, vr, code), finish(a_s, ar, code));
-    code
 }

@@ -225,18 +225,74 @@ export class DelayMeter {
 }
 
 // What the viewer shows after the socket closes. phase: "socket" (relay not yet answering),
-// "handshake" (sent message 1), "confirm" (sent confirm_a), "live" (handshake done).
-// bye: the agent said goodbye. The server turns a dropped agent into 4000 as well, so
-// only a goodbye tells an ended session from a lost one.
+// "handshake" (sent message 1), "confirm" (sent confirm_a), "rejected" (confirm_b did not
+// verify), "live" (handshake done). bye: the agent said goodbye. The server turns a
+// dropped agent into 4000 as well, so only a goodbye tells an ended session from a lost one.
 export function closedState(code, phase, mode, bye = false) {
+  // Only the agent's refusal of confirm_a, or a confirm_b that fails, means a wrong secret.
+  if (phase === "rejected" || (phase === "confirm" && code === CLOSE.NOT_ALLOWED)) return "wrong_secret";
   if (code === CLOSE.OFFLINE) return mode === "assist" ? "no_code" : "offline";
   if (code === CLOSE.NO_ANSWER) return "no_answer";
   if (code === CLOSE.REPLACED) return "replaced";
-  if (phase === "confirm") return "wrong_secret";
+  if (phase === "confirm") return "lost";
   if (phase === "live") return bye ? "ended" : "lost";
   // The relay opened but the agent closed it without answering, as it does while paused.
   if (code === CLOSE.NOT_ALLOWED || (phase === "handshake" && code === CLOSE.ENDED)) return "not_allowed";
   return "unreachable";
+}
+
+// One audit log entry in plain words: [what happened, details]. Entries are flat objects
+// with time, event and fields such as operator, machine, name, addr, code, by and seconds.
+// names maps machine ids to names, for entries that carry none. The result is plain text.
+const EVENTS = {
+  login_ok: "Signed in",
+  login_failed: "Wrong password",
+  token_created: "Enrolment command",
+  enroll: "Machine enrolled",
+  machine_removed: "Machine removed",
+  viewer_connected: "Viewer connected",
+  viewer_disconnected: "Viewer disconnected",
+};
+export function activity(a, names = new Map()) {
+  const text = (v) => (v === undefined || v === null || v === "" ? "" : String(v));
+  const who = text(a.operator) || "The operator";
+  const from = a.addr ? ` from ${text(a.addr)}` : "";
+  const machine =
+    a.machine === "assist" ? `${text(a.name) || "a machine"} (assist)` :
+    text(a.name) || text(names.get(a.machine)) || (a.machine ? `machine ${text(a.machine)}` : "a machine");
+  const label = EVENTS[a.event] ?? text(a.event).replaceAll("_", " ");
+  switch (a.event) {
+    case "login_ok": return [label, `${who} signed in${from}.`];
+    case "login_failed": return [label, `Someone tried a wrong password${from}.`];
+    case "token_created": return [label, `${who} created an enrolment command${from}.`];
+    case "enroll": return [label, `${machine} enrolled${from}.`];
+    case "machine_removed": return [label, `${who} removed ${machine}${from}.`];
+    case "viewer_connected": return [label, `${who} connected to ${machine}${from}.`];
+    case "viewer_disconnected":
+      return [label, `${who} was connected to ${machine}${from} for ${duration(a.seconds)}. ${endReason(a.code, a.by)}`];
+  }
+  const rest = Object.entries(a).filter(([k]) => k !== "time" && k !== "event");
+  return [label, rest.map(([k, v]) => `${k.replaceAll("_", " ")}: ${typeof v === "object" ? JSON.stringify(v) : v}`).join(", ")];
+}
+
+// Why a relay closed, from the close code and the side that closed it.
+export function endReason(code, by) {
+  if (code === CLOSE.REPLACED) return "Another viewer took over.";
+  if (by === "viewer") return "The viewer closed it or lost its connection.";
+  if (by === "machine") {
+    return code === CLOSE.NOT_ALLOWED
+      ? "The machine refused: a wrong key or code, a pause after wrong keys, or the person declined."
+      : "The machine closed it or lost its connection.";
+  }
+  if (by === "server") return code === CLOSE.NOT_ALLOWED ? "The machine was removed." : "The server stopped.";
+  return code ? `Close code ${code}.` : "";
+}
+
+export function duration(seconds) {
+  const s = Math.max(0, Math.round(Number(seconds) || 0));
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} min`;
+  return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
 }
 
 // Times from the API: seconds or milliseconds since 1970, or an ISO string.

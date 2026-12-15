@@ -129,7 +129,11 @@ test("delay meter survives clock wrap", () => {
 
 test("close codes by phase", () => {
   assert.equal(L.closedState(4003, "confirm", "unattended"), "wrong_secret");
-  assert.equal(L.closedState(1006, "confirm", "assist"), "wrong_secret");
+  assert.equal(L.closedState(null, "rejected", "assist"), "wrong_secret");
+  // Anything else during key confirmation is a lost connection, not a wrong key.
+  assert.equal(L.closedState(1006, "confirm", "assist"), "lost");
+  assert.equal(L.closedState(4000, "confirm", "unattended"), "lost");
+  assert.equal(L.closedState(4002, "confirm", "unattended"), "no_answer");
   assert.equal(L.closedState(4003, "socket", "unattended"), "not_allowed");
   assert.equal(L.closedState(4000, "handshake", "unattended"), "not_allowed");
   assert.equal(L.closedState(1006, "handshake", "unattended"), "unreachable");
@@ -139,6 +143,26 @@ test("close codes by phase", () => {
   assert.equal(L.closedState(4000, "live", "unattended"), "lost");
   assert.equal(L.closedState(4000, "live", "unattended", true), "ended");
   assert.equal(L.closedState(1006, "live", "unattended", true), "ended");
+});
+
+test("activity entries in plain words, as text", () => {
+  const names = new Map([["ab".repeat(16), "Front desk"]]);
+  const id = "ab".repeat(16);
+  const at = (e) => L.activity(e, names);
+  assert.deepEqual(at({ time: 1, event: "login_failed", addr: "203.0.113.9" }), ["Wrong password", "Someone tried a wrong password from 203.0.113.9."]);
+  assert.deepEqual(at({ event: "viewer_connected", operator: "Op", machine: id, addr: "203.0.113.9" }),
+    ["Viewer connected", "Op connected to Front desk from 203.0.113.9."]);
+  assert.deepEqual(at({ event: "viewer_disconnected", operator: "Op", machine: id, name: "PC-7", addr: "2001:db8::1", code: 4003, by: "machine", seconds: 3 }),
+    ["Viewer disconnected", "Op was connected to PC-7 from 2001:db8::1 for 3 s. The machine refused: a wrong key or code, a pause after wrong keys, or the person declined."]);
+  assert.equal(at({ event: "viewer_disconnected", operator: "Op", machine: "assist", name: "<b>x</b>", code: 4000, by: "viewer", seconds: 3725 })[1],
+    "Op was connected to <b>x</b> (assist) for 1 h 2 min. The viewer closed it or lost its connection.");
+  assert.equal(at({ event: "viewer_disconnected", machine: id, code: 4004, by: "server", seconds: 61 })[1],
+    "The operator was connected to Front desk for 1 min. Another viewer took over.");
+  assert.equal(at({ event: "machine_removed", operator: "Op", machine: "cd".repeat(16), addr: "10.0.0.1" })[1],
+    `Op removed machine ${"cd".repeat(16)} from 10.0.0.1.`);
+  assert.deepEqual(at({ time: 1, event: "something_new", count: 2 }), ["something new", "count: 2"]);
+  assert.equal(L.endReason(4003, "server"), "The machine was removed.");
+  assert.equal(L.endReason(4000, "server"), "The server stopped.");
 });
 
 test("times", () => {

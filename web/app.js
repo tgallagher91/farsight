@@ -1,7 +1,7 @@
 // The operator console: sign-in, machines, enrolment, assist codes and activity.
 import init, { splitAssistCode, normalizeAccessKey } from "./pkg/farsight_proto.js";
 import { Viewer } from "./viewer.js";
-import { toDate, ago } from "./logic.js";
+import { toDate, ago, activity } from "./logic.js";
 
 const $ = (id) => document.getElementById(id);
 const KEY_PREFIX = "farsight.key.";
@@ -51,6 +51,10 @@ const app = {
     try {
       await api("/api/me");
     } catch {}
+  },
+  // A relay closed; the server logged its end before closing it.
+  relayClosed() {
+    if (!$("console").hidden) loadActivity();
   },
 };
 
@@ -195,7 +199,9 @@ async function loadActivity() {
   try {
     const entries = (await api("/api/audit?limit=20")) ?? [];
     $("activity-status").textContent = entries.length ? "" : "Nothing yet.";
+    const names = new Map(machines.map((m) => [m.id, m.name]));
     $("activity").replaceChildren(...entries.map((a) => {
+      const [what, details] = activity(a, names);
       const li = el("li");
       const d = toDate(a.time);
       const t = el("time", "when", d ? fmtTime(d) : "");
@@ -203,7 +209,7 @@ async function loadActivity() {
         t.dateTime = d.toISOString();
         t.title = d.toLocaleString();
       }
-      li.append(t, el("span", "event", String(a.event ?? "").replaceAll("_", " ")), el("span", "details", details(a.details)));
+      li.append(t, el("span", "event", what), el("span", "details", details));
       return li;
     }));
   } catch (x) {
@@ -214,12 +220,6 @@ async function loadActivity() {
 function fmtTime(d) {
   const sameDay = d.toDateString() === new Date().toDateString();
   return sameDay ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-}
-
-function details(v) {
-  if (v === null || v === undefined) return "";
-  if (typeof v !== "object") return String(v);
-  return Object.entries(v).map(([k, x]) => `${k.replaceAll("_", " ")}: ${typeof x === "object" ? JSON.stringify(x) : x}`).join(", ");
 }
 
 // Dialogs ------------------------------------------------------------------

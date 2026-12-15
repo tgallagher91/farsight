@@ -846,6 +846,8 @@ fn the_fake_screen_shows_known_colours() {
                 px(1000, 600),
                 px(500, 40),
                 px(0, 300),
+                px(404, 580),
+                px(596, 580),
             ],
         ));
     });
@@ -859,7 +861,9 @@ fn the_fake_screen_shows_known_colours() {
             [0, 0, 255],
             [255, 255, 255],
             [128; 3],
-            [0; 3]
+            [0; 3],
+            [64; 3],
+            [64, 192, 192]
         ]
     );
     assert_eq!(update.monitors.map(|m| m.1), Some(1));

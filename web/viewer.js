@@ -169,7 +169,14 @@ export class Viewer {
       return;
     }
     if (this.phase === "confirm") {
-      if (this.session.feed(u8) !== undefined || !this.session.ready) throw new Error("handshake out of order");
+      let ok = false;
+      try {
+        ok = this.session.feed(u8) === undefined && this.session.ready;
+      } catch {}
+      if (!ok) {
+        this.phase = "rejected";
+        return this.closed(null);
+      }
       this.phase = "live";
       clearTimeout(this.handshakeTimer);
       this.send({ t: "hello" });
@@ -305,7 +312,8 @@ export class Viewer {
   }
 
   exit(then) {
-    if (this.ws && this.phase === "live") {
+    const ws = this.ws;
+    if (ws && this.phase === "live") {
       this.releaseAll();
       this.send({ t: "bye" });
     }
@@ -313,6 +321,7 @@ export class Viewer {
     this.resetSession();
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     this.app.viewerClosed(then);
+    ws?.addEventListener("close", () => this.app.relayClosed());
   }
 
   closeSocket() {

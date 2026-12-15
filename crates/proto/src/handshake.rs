@@ -305,6 +305,56 @@ mod tests {
         .unwrap()
     }
 
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// The key schedule against values computed independently with Python's standard
+    /// library: `hashlib.sha256` for `th`, and HKDF written out from RFC 5869 and the
+    /// confirmations with `hmac`. SPAKE2 output: bytes 1 to 32. `pake_a`: `A` and 32 bytes
+    /// of 0x11. `pake_b`: `B` and 32 bytes of 0x22. Unattended mode, target `MACHINE`.
+    #[test]
+    fn key_schedule_known_answer() {
+        const TH: &str = "6d03523d5f6f73ee46be54f17da3c8f0af4dbd383c00db0ba38212ea96afbcd4";
+        const TO_AGENT: &str = "a072fc3aaf5b3371119baa2d2a986cdd87e25ca50957a3222f0333b089d5fd65";
+        const TO_VIEWER: &str = "1c186802d6dc751212a95f138230f497f25d89a2afc1ff563522b0950f1d4fe1";
+        const CONFIRM_A: &str = "12f18836c9084b3e4f596c9024bcd63c3d186702c16105e8171fe6f8ed086be1";
+        const CONFIRM_B: &str = "d6086280f40b7982a54616b33787e8fef9b9a1091e29e5dc0b317c7e0f05b7ca";
+        let spake: Vec<u8> = (1..=32).collect();
+        let mut th = transcript(Mode::Unattended, MACHINE);
+        th.update([&b"A"[..], &[0x11; 32]].concat());
+        th.update([&b"B"[..], &[0x22; 32]].concat());
+        let th: [u8; 32] = th.finalize().into();
+        assert_eq!(th.to_vec(), unhex(TH));
+        let keys = Keys::new(&spake, th);
+        let confirm = |agent| keys.confirm(agent).finalize().into_bytes().to_vec();
+        assert_eq!(confirm(false), unhex(CONFIRM_A));
+        assert_eq!(confirm(true), unhex(CONFIRM_B));
+        // The record layer uses exactly these keys, with nonce 0 first.
+        let (mut seal, mut open) = keys.records(true);
+        let nonce = [0u8; 12].into();
+        let to_agent = ChaCha20Poly1305::new_from_slice(&unhex(TO_AGENT)).unwrap();
+        let sealed = seal.seal(b"to agent").unwrap();
+        assert_eq!(to_agent.decrypt(&nonce, &sealed[..]).unwrap(), b"to agent");
+        let to_viewer = ChaCha20Poly1305::new_from_slice(&unhex(TO_VIEWER)).unwrap();
+        let sealed = to_viewer.encrypt(&nonce, &b"to viewer"[..]).unwrap();
+        assert_eq!(open.open(&sealed).unwrap(), b"to viewer");
+    }
+
+    #[test]
+    fn record_keys_depend_on_the_spake2_secret() {
+        let th = [7u8; 32];
+        let (a, b) = (Keys::new(&[1; 32], th), Keys::new(&[2; 32], th));
+        for r in [0..32, 32..64, 64..96, 96..128] {
+            assert_ne!(a.okm[r.clone()], b.okm[r]);
+        }
+        let ((mut seal, _), (_, mut open)) = (a.records(true), b.records(false));
+        assert_eq!(open.open(&seal.seal(b"x").unwrap()), Err(Error::Open));
+    }
+
     #[test]
     fn right_password_connects_both_ways() {
         let ((mut vs, mut vo), (mut as_, mut ao)) = ok();

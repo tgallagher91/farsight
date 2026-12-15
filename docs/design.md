@@ -79,7 +79,8 @@ The message layer does not depend on the transport, so WebRTC data channels can 
 - While a session is active and a user is logged on, the `ui` process shows a banner that stays on top, names the operator, and has a Disconnect button.
 - If the `ui` process cannot start or stops while a user is logged on, the host ends the session.
 - In assist mode, nothing is captured until the person chooses "Allow control" or "View only".
-- Each session start and end is written to the Windows event log and to the server's audit log.
+- Each session start and end is written to the Windows event log.
+- The server cannot see inside the encrypted session, so its audit log records only what it sees: `viewer_connected` when the viewer and the agent's relay socket are joined, and `viewer_disconnected` with the close code, which side closed (`viewer`, `machine` or `server`) and the seconds it lasted. A wrong key shows as a short connection that the machine closed with 4003. The agent does not report sessions to the server, because the log would then hold claims from the machine and the control connection would need a message from the agent. The server writes `viewer_disconnected` before it closes either socket.
 
 ## Protocol
 
