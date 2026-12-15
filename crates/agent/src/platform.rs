@@ -54,7 +54,31 @@ pub struct Shape {
 //
 // send_cad() -> bool                        asks for Ctrl+Alt+Del; false if this agent cannot
 // log_event(&str)                           Windows event log, or stderr
-// start_ui(assist: bool) -> Option<UiLink>  None if nobody is logged on
+// start_ui() -> Option<UiLink>             unattended only; None if nobody is logged on
+
+/// Keeps the machine and its display awake (`true`) or lets them sleep again (`false`).
+/// The state belongs to the calling thread, so call both on the same long-lived thread.
+pub fn keep_awake(on: bool) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Power::{
+            ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+        };
+        let flags = if on {
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        // SAFETY: takes flags only.
+        unsafe { SetThreadExecutionState(flags) };
+    }
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
+/// Capacity of each `UiLink` channel. File chunks go to the UI without waiting, and a
+/// viewer keeps up to 2 MiB unacknowledged, which is 32 chunks; the rest is headroom.
+pub const UI_QUEUE: usize = 64;
 
 /// The link to the process or thread that talks to the person at the machine. It is
 /// either a child process running as the logged-on user or, in assist mode, the main

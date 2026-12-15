@@ -47,4 +47,9 @@ assert.throws(() => a2.feed(confirmA), /key confirmation failed/);
 assert.ok(!a2.ready && !v2.ready);
 assert.throws(() => v2.seal(text));
 
+const h = new m.Sha256();
+h.update(new TextEncoder().encode("a"));
+h.update(new TextEncoder().encode("bc"));
+assert.equal(h.finishHex(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
 console.log("wasm-test: ok");

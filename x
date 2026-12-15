@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs every build step inside the build image. Usage: ./x check|test|agent|server|web|all|cargo ARGS...
+# Runs every build step inside the build image. Usage: ./x check|test|agent|server|web|e2e|all|cargo ARGS...
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -34,6 +34,7 @@ case "${1:-}" in
     run cargo rustc --locked -p farsight-proto --target wasm32-unknown-unknown --features test-agent --crate-type cdylib
     run wasm-bindgen --target web --out-dir /cache/wasm-test /cache/target/wasm32-unknown-unknown/debug/farsight_proto.wasm
     run node crates/proto/wasm-test.mjs /cache/wasm-test
+    run node --test web/test/logic.test.mjs
     ;;
   agent)
     run cargo build --locked --release -p farsight --target "$win"
@@ -64,15 +65,25 @@ case "${1:-}" in
     run cargo rustc --locked --release -p farsight-proto --target wasm32-unknown-unknown --features wasm --crate-type cdylib
     run wasm-bindgen --target web --out-dir web/pkg /cache/target/wasm32-unknown-unknown/release/farsight_proto.wasm
     ;;
+  e2e)
+    # The server and the agent with its test pattern, driven through the web page in
+    # headless Chromium from the Playwright image. `./x e2e measure` measures instead.
+    "$0" web
+    run cargo build --locked --release -p farsight-server -p farsight
+    docker run --rm --init --user "$(id -u):$(id -g)" -e HOME=/tmp -e npm_config_update_notifier=false \
+      -v "$PWD:/src" -w /src/tests/e2e -v "$cache:/cache" -e FARSIGHT_BIN=/cache/target/release \
+      mcr.microsoft.com/playwright:v1.62.1-noble@sha256:c091b21d9fae78c76e85cd4356431e9b018402f172a214fc7d7a5e9a7e29d8ac \
+      bash -c 'npm ci --no-audit --no-fund --loglevel=error && node e2e.mjs "$@"' e2e "${@:2}"
+    ;;
   all)
-    for step in check test agent server web; do "$0" "$step"; done
+    for step in check test agent server web e2e; do "$0" "$step"; done
     ;;
   cargo)
     shift
     run cargo "$@"
     ;;
   *)
-    echo "usage: ./x check|test|agent|server|web|all|cargo ARGS..." >&2
+    echo "usage: ./x check|test|agent|server|web|e2e|all|cargo ARGS..." >&2
     exit 2
     ;;
 esac

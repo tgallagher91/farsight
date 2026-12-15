@@ -1,0 +1,46 @@
+name: farsight
+
+services:
+  server:
+    build: { context: .., dockerfile: deploy/Dockerfile, target: server }
+    image: farsight-server:local
+    restart: unless-stopped
+    environment:
+      FARSIGHT_ORIGIN: ${FARSIGHT_ORIGIN:?set FARSIGHT_ORIGIN in .env}
+      FARSIGHT_ADMIN_PASSWORD: ${FARSIGHT_ADMIN_PASSWORD:?set FARSIGHT_ADMIN_PASSWORD in .env}
+      FARSIGHT_OPERATOR: ${FARSIGHT_OPERATOR:-Administrator}
+      # Served at /download/farsight.exe once the file is in the data volume.
+      FARSIGHT_AGENT_EXE: /data/farsight.exe
+    volumes:
+      - data:/data
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 15s
+
+  caddy:
+    build: { context: .., dockerfile: deploy/Dockerfile, target: caddy }
+    image: farsight-caddy:local
+    restart: unless-stopped
+    depends_on: [server]
+    environment:
+      FARSIGHT_HOST: ${FARSIGHT_HOST:?set FARSIGHT_HOST in .env}
+    ports:
+      - "${FARSIGHT_HTTP_PORT:-80}:80"
+      - "${FARSIGHT_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/caddy
+    user: "65532:65532"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Lets the non-root user bind ports 80 and 443 inside its own network namespace.
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
+
+volumes:
+  data:
+  caddy:
