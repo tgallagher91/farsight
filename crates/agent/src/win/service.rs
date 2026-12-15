@@ -2,10 +2,9 @@
 //! sends Ctrl+Alt+Del when the host asks for it.
 //!
 //! Ctrl+Alt+Del: the host sets the auto-reset event `Global\FarsightCad`, which only SYSTEM
-//! may open, and the service calls `SendSAS(FALSE)`. Microsoft's SendSAS page says only
-//! that a service impersonating another token sends the SAS to that token's session; it
-//! does not say where a call without impersonation goes. So the service impersonates its
-//! own token set to the console session around the call.
+//! may open, and the service calls `SendSAS(FALSE)`. Called that way from session 0 it
+//! reaches the console session, as tests/windows shows on Windows Server 2022 and 2025.
+//! Impersonating its own token set to the console session instead did nothing there.
 
 use super::spawn::{launch, user_token};
 use super::{NAME, Owned, Sddl, log_event, reg_dword, system_fn};
