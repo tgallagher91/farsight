@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs every build step inside the build image. Usage: ./x check|test|agent|server|web|e2e|all|cargo ARGS...
+# Runs every build step inside the build image. Usage: ./x check|test|agent|server|web|windows|e2e|all|cargo ARGS...
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -65,6 +65,19 @@ case "${1:-}" in
     run cargo rustc --locked --release -p farsight-proto --target wasm32-unknown-unknown --features wasm --crate-type cdylib
     run wasm-bindgen --target web --out-dir web/pkg /cache/target/wasm32-unknown-unknown/release/farsight_proto.wasm
     ;;
+  windows)
+    # What the Windows runner tests need, in dist/: the agent, the server for Windows,
+    # the agent's unit tests built for Windows, and web/pkg.
+    "$0" agent
+    "$0" web
+    run cargo build --locked --release -p farsight-server --target "$win"
+    cp "$cache/target/$win/release/farsight-server.exe" dist/
+    rm -rf dist/unit && mkdir -p dist/unit
+    run cargo test --locked --release --no-run -p farsight -p farsight-proto --target "$win" \
+      --message-format=json | sed -n 's|.*"executable":"/cache/\([^"]*\)".*|\1|p' |
+      while read -r exe; do cp "$cache/$exe" dist/unit/; done
+    ls dist/unit
+    ;;
   e2e)
     # The server and the agent with its test pattern, driven through the web page in
     # headless Chromium from the Playwright image. `./x e2e measure` measures instead.
@@ -83,7 +96,7 @@ case "${1:-}" in
     run cargo "$@"
     ;;
   *)
-    echo "usage: ./x check|test|agent|server|web|e2e|all|cargo ARGS..." >&2
+    echo "usage: ./x check|test|agent|server|web|windows|e2e|all|cargo ARGS..." >&2
     exit 2
     ;;
 esac
