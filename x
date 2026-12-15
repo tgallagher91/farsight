@@ -47,6 +47,11 @@ case "${1:-}" in
       echo "error: dist/farsight.exe depends on a mingw runtime DLL" >&2
       exit 1
     fi
+    # Delay loaded in crates/agent/build.rs (DELAYED); a direct import would undo that.
+    if grep -qiE '^(d3d11|dxgi|ncrypt|secur32|userenv)\.dll$' <<<"$dlls"; then
+      echo "error: dist/farsight.exe imports a DLL directly that must be delay loaded" >&2
+      exit 1
+    fi
     run cargo about generate --locked --fail --manifest-path crates/agent/Cargo.toml \
       -o dist/THIRD-PARTY-LICENSES.txt crates/agent/about.hbs
     run bash -euc '
@@ -69,7 +74,11 @@ case "${1:-}" in
     ;;
   windows)
     # What the Windows runner tests need, in dist/: the agent, the server for Windows,
-    # the agent's unit tests built for Windows, and web/pkg.
+    # the agent's unit tests built for Windows, web/pkg, and for the DLL planting test
+    # the agent without its DLL search hardening.
+    run env FARSIGHT_UNHARDENED=1 cargo build --locked --release -p farsight --target "$win"
+    mkdir -p dist/unhardened
+    cp "$cache/target/$win/release/farsight.exe" dist/unhardened/
     "$0" agent
     "$0" web
     run cargo build --locked --release -p farsight-server --target "$win"

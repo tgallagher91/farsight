@@ -39,6 +39,7 @@ jobs:
             dist/farsight.exe
             dist/farsight-server.exe
             dist/unit/
+            dist/unhardened/
             web/pkg/
           if-no-files-found: error
           retention-days: 3

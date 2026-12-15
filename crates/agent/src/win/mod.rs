@@ -58,10 +58,11 @@ pub fn log_event(text: &str) {
 }
 
 /// The image's load configuration. Its `DependentLoadFlags` make the loader resolve the
-/// static imports, and theirs, from System32 only. The assist exe runs from a downloads
-/// folder, and many imports (d3d11, dxgi, crypt32, ncrypt, secur32, userenv and more) are
-/// not KnownDLLs, so a DLL planted beside it would otherwise load before `main`. The GNU
-/// linker points the PE header at this symbol by its name; `./x agent` checks the result.
+/// exe's own static imports from System32 only, but not their imports. The assist exe
+/// runs from a downloads folder, where a DLL planted beside it would otherwise load
+/// before `main`. Imports whose own imports are not KnownDLLs are delay loaded instead;
+/// see `DELAYED` in build.rs. GNU ld 2.44 does not point the PE header at this symbol,
+/// so `./x agent` does, and checks the flags.
 #[used]
 #[allow(non_upper_case_globals)]
 #[unsafe(no_mangle)]
@@ -73,8 +74,8 @@ static _load_config_used: IMAGE_LOAD_CONFIG_DIRECTORY64 = {
     c
 };
 
-/// Makes `LoadLibrary` search System32 only, for DLLs loaded at run time; the static
-/// imports are covered by `_load_config_used`.
+/// Makes `LoadLibrary`, and so the delay loaded imports, search System32 only, for the
+/// DLL and its dependencies.
 pub fn harden_dll_search() {
     // SAFETY: plain call.
     let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };

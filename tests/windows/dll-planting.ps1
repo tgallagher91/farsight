@@ -1,20 +1,47 @@
 # DLL planting: a DLL put beside a downloaded farsight.exe must not load in place of the
-# System32 one. For every DLL a running farsight.exe loads from System32, this plants a
-# DLL of that name that has none of the expected exports beside the exe. If the loader
-# took it, the process could not start. The same exe with its load configuration entry
-# cleared must fail, or the test proves nothing.
+# System32 one. Three commands load what the agent needs: --version, a screen capture,
+# and an install that starts a TLS handshake with a listener that never answers it. For
+# each DLL they load from System32 that is not listed as a KnownDLL, the test plants a
+# DLL of that name, with none of the expected exports, beside the exe. If the loader
+# took it, the command could not run as it does without it. The agent built without
+# its hardening (dist\unhardened) must fail this, or the test proves nothing.
 $ErrorActionPreference = 'Stop'
 Add-Type -Namespace Plant -Name Native -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);'
 # No error box for a process that cannot load a DLL; child processes inherit this.
 [void][Plant.Native]::SetErrorMode(0x8003)
+# Accepts connections, waits 1.5 s and closes them: the TLS client gets no answer.
+Add-Type -TypeDefinition @'
+public static class Silent {
+    public static int Listen() {
+        var l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        l.Start();
+        new System.Threading.Thread(() => {
+            for (;;) {
+                var c = l.AcceptTcpClient();
+                new System.Threading.Thread(() => { System.Threading.Thread.Sleep(1500); c.Close(); }).Start();
+            }
+        }) { IsBackground = true }.Start();
+        return ((System.Net.IPEndPoint)l.LocalEndpoint).Port;
+    }
+}
+'@
 
-$exe = (Resolve-Path "$PSScriptRoot\..\..\dist\farsight.exe").Path
+$root = (Resolve-Path "$PSScriptRoot\..\..").Path
+$exes = @{ fixed = "$root\dist\farsight.exe"; unfixed = "$root\dist\unhardened\farsight.exe" }
 $work = Join-Path $env:RUNNER_TEMP 'dll-planting'
 Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $work | Out-Null
 $sys = [Environment]::SystemDirectory
+$port = [Silent]::Listen()
+$commands = [ordered]@{
+    version = '--version'
+    capture = 'selftest-capture'
+    tls     = "install --server https://127.0.0.1:$port --token 0123456789abcdef0123456789abcdef"
+}
+if (Test-Path "$env:ProgramFiles\Farsight") { throw 'Farsight is already installed' }
 
-function Run($file, $arguments) {
+# Runs a command; with $modules, also returns what it has loaded from System32 after 1 s.
+function Run($file, $arguments, [switch]$modules) {
     $psi = [Diagnostics.ProcessStartInfo]::new($file, $arguments)
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
@@ -22,62 +49,53 @@ function Run($file, $arguments) {
     $p = [Diagnostics.Process]::Start($psi)
     $out = $p.StandardOutput.ReadToEndAsync()
     $err = $p.StandardError.ReadToEndAsync()
+    $loaded = @()
+    if ($modules) {
+        Start-Sleep -Milliseconds 1000
+        $loaded = $p.Modules | Where-Object { (Split-Path $_.FileName) -eq $sys } | ForEach-Object { $_.ModuleName.ToLower() }
+    }
     if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "$file $arguments did not finish" }
-    [pscustomobject]@{ Code = $p.ExitCode; Out = $out.Result + $err.Result }
+    [pscustomobject]@{ Code = $p.ExitCode; Out = ($out.Result + $err.Result).Trim(); Loaded = $loaded }
 }
 
-# What a capturing farsight.exe loads from System32.
-$psi = [Diagnostics.ProcessStartInfo]::new($exe, 'selftest-capture')
-$psi.UseShellExecute = $false
-$psi.RedirectStandardOutput = $true
-$p = [Diagnostics.Process]::Start($psi)
-Start-Sleep -Milliseconds 2000
-$loaded = $p.Modules | Where-Object { (Split-Path $_.FileName) -eq $sys } | ForEach-Object { $_.ModuleName.ToLower() } | Sort-Object -Unique
-$p.WaitForExit()
-$known = (Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs').GetValueNames() |
-    ForEach-Object { (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs').$_.ToLower() }
-$names = $loaded | Where-Object { $_ -notin $known }
-"farsight.exe loads $($loaded.Count) DLLs from System32; $($names.Count) are not listed as KnownDLLs:"
-"  $($names -join ' ')"
-
-# A real x64 DLL that farsight.exe does not load, so its exports match nothing it needs.
-$bait = @('wer.dll', 'cabinet.dll', 'resutils.dll') | Where-Object { $_ -notin $loaded -and (Test-Path "$sys\$_") } | Select-Object -First 1
-"Planted DLLs are copies of $bait."
-
-# The same exe without the load configuration entry (data directory 10).
-$unfixed = Join-Path $work 'unfixed.exe'
-$b = [IO.File]::ReadAllBytes($exe)
-$entry = [BitConverter]::ToInt32($b, 0x3c) + 24 + 112 + 10 * 8
-if ([BitConverter]::ToUInt32($b, $entry) -eq 0) { throw 'dist\farsight.exe has no load configuration entry' }
-[Array]::Clear($b, $entry, 8)
-[IO.File]::WriteAllBytes($unfixed, $b)
-
-$failed = @{ fixed = @(); unfixed = @() }
-foreach ($name in $names) {
-    foreach ($kind in 'fixed', 'unfixed') {
+$known = $(
+    $k = Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs'
+    $k.GetValueNames() | ForEach-Object { $k.GetValue($_).ToLower() }
+)
+$results = @{}
+foreach ($kind in 'fixed', 'unfixed') {
+    $exe = $exes[$kind]
+    $base = @{}
+    $loaded = @()
+    foreach ($c in $commands.Keys) {
+        $base[$c] = Run $exe $commands[$c] -modules
+        $loaded += $base[$c].Loaded
+        "$kind, $c, nothing planted: exit $($base[$c].Code): $($base[$c].Out -replace '\s+', ' ')"
+    }
+    if ($base.version.Code -ne 0 -or $base.capture.Out -notmatch 'frames [1-9]' -or $base.tls.Code -ne 1) {
+        throw "$kind farsight.exe does not run as expected with nothing planted"
+    }
+    $names = $loaded | Sort-Object -Unique | Where-Object { $_ -notin $known }
+    "$kind farsight.exe loads $($names.Count) DLLs from System32 that are not listed as KnownDLLs: $($names -join ' ')"
+    # A real x64 DLL that the agent does not load, so its exports match nothing it needs.
+    $bait = @('wer.dll', 'cabinet.dll', 'resutils.dll') | Where-Object { $_ -notin $loaded -and (Test-Path "$sys\$_") } | Select-Object -First 1
+    $results[$kind] = @()
+    foreach ($name in $names) {
         $dir = Join-Path $work "$kind-$name"
         New-Item -ItemType Directory $dir | Out-Null
-        Copy-Item (@{ fixed = $exe; unfixed = $unfixed }[$kind]) "$dir\farsight.exe"
+        Copy-Item $exe "$dir\farsight.exe"
         Copy-Item "$sys\$bait" "$dir\$name"
-        $r = Run "$dir\farsight.exe" '--version'
-        if ($r.Code -ne 0 -or $r.Out -notmatch '^farsight ') {
-            $failed[$kind] += '{0} (exit {1:x8})' -f $name, $r.Code
+        foreach ($c in $commands.Keys) {
+            $r = Run "$dir\farsight.exe" $commands[$c]
+            if ($r.Code -ne $base[$c].Code) { $results[$kind] += '{0} in {1} (exit {2:x8})' -f $name, $c, $r.Code }
         }
         Remove-Item -Recurse -Force $dir
     }
+    "$kind farsight.exe took these planted DLLs (planted copies of $bait): $($results[$kind] -join ', ')"
 }
-"Without the fix, these planted DLLs loaded: $($failed.unfixed -join ', ')"
-"With the fix, these planted DLLs loaded: $($failed.fixed -join ', ')"
-
-# Everything planted at once, while capturing, which loads more at run time.
-$dir = Join-Path $work 'all'
-New-Item -ItemType Directory $dir | Out-Null
-Copy-Item $exe "$dir\farsight.exe"
-$names | ForEach-Object { Copy-Item "$sys\$bait" "$dir\$_" }
-$r = Run "$dir\farsight.exe" 'selftest-capture'
-"All planted, capturing: exit $($r.Code): $($r.Out.Trim())"
 Remove-Item -Recurse -Force $work
+if (Test-Path "$env:ProgramFiles\Farsight") { throw 'the failing install changed something' }
 
-if ($failed.unfixed.Count -eq 0) { throw 'no planted DLL loaded even without the fix, so this test detects nothing' }
-if ($failed.fixed.Count -ne 0) { throw "planted DLLs loaded: $($failed.fixed -join ', ')" }
-if ($r.Code -ne 0 -or $r.Out -notmatch 'frames [1-9]') { throw 'capture failed with planted DLLs' }
+if ($results.unfixed.Count -eq 0) { throw 'no planted DLL loaded even without the hardening, so this test detects nothing' }
+if ($results.fixed.Count -ne 0) { throw "planted DLLs loaded: $($results.fixed -join ', ')" }
+'No planted DLL loaded.'

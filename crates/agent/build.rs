@@ -17,6 +17,60 @@ fn main() {
 
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         resources();
+        println!("cargo::rerun-if-env-changed=FARSIGHT_UNHARDENED");
+        // Only for the DLL planting test's comparison build.
+        if std::env::var_os("FARSIGHT_UNHARDENED").is_none() {
+            delay_load();
+        }
+    }
+}
+
+/// Imports that are not KnownDLLs and themselves import DLLs that are not, such as
+/// secur32 (sspicli) and ncrypt (ntasn1), with every function any crate here uses. The
+/// load configuration covers only the exe's own imports, and before `main` the loader
+/// would take theirs from the exe's folder. Delay loaded, they load on first use, after
+/// `main` has restricted the search to System32. `./x agent` checks that none of them
+/// is still imported directly, which happens when a crate starts using another function.
+const DELAYED: [(&str, &[&str]); 5] = [
+    ("d3d11", &["D3D11CreateDevice"]),
+    ("dxgi", &["CreateDXGIFactory1"]),
+    ("ncrypt", &["NCryptFreeObject"]),
+    (
+        "secur32",
+        &[
+            "AcceptSecurityContext",
+            "AcquireCredentialsHandleA",
+            "AcquireCredentialsHandleW",
+            "DecryptMessage",
+            "DeleteSecurityContext",
+            "EncryptMessage",
+            "FreeContextBuffer",
+            "FreeCredentialsHandle",
+            "InitializeSecurityContextW",
+            "QueryContextAttributesW",
+        ],
+    ),
+    ("userenv", &["GetUserProfileDirectoryW"]),
+];
+
+fn delay_load() {
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let dlltool = format!(
+        "{}-w64-mingw32-dlltool",
+        std::env::var("CARGO_CFG_TARGET_ARCH").unwrap()
+    );
+    println!("cargo::rustc-link-search=native={}", out.display());
+    for (dll, functions) in DELAYED {
+        let def = out.join(format!("{dll}.def"));
+        std::fs::write(&def, format!("EXPORTS\n{}\n", functions.join("\n"))).unwrap();
+        run(Command::new(&dlltool)
+            .arg("-d")
+            .arg(&def)
+            .args(["-D", &format!("{dll}.dll"), "-y"])
+            .arg(out.join(format!("libdelay_{dll}.a"))));
+        // Whole, so that these define the import symbols before the libraries that rustc
+        // generates for the same functions are searched.
+        println!("cargo::rustc-link-lib=static:+whole-archive=delay_{dll}");
     }
 }
 

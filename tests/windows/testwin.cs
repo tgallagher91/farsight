@@ -1,0 +1,195 @@
+// A small helper for the Windows tests, built on the runner with the .NET Framework's csc.
+//   testwin window LOG       A borderless window over the primary monitor in four known
+//                            colours. Logs every key and mouse event on the desktop (low
+//                            level hooks) and the characters it receives, as JSON lines.
+//                            With "moving", a block crosses it and the time is drawn in it.
+//   testwin find CLASS       Prints the top-level windows of that class as JSON.
+//   testwin click X Y        Clicks there with the local mouse.
+//   testwin desktop          Prints the name of the input desktop, or the error.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows.Forms;
+
+static class TestWin {
+    delegate IntPtr HookProc(int code, IntPtr wp, IntPtr lp);
+    delegate bool EnumProc(IntPtr h, IntPtr lp);
+    [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int id, HookProc proc, IntPtr mod, uint thread);
+    [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr h, int code, IntPtr wp, IntPtr lp);
+    [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandle(string name);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc proc, IntPtr lp);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, EnumProc proc, IntPtr lp);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
+    [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr h);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern void mouse_event(uint f, int x, int y, int d, IntPtr e);
+    [DllImport("user32.dll", SetLastError = true)] static extern IntPtr OpenInputDesktop(uint f, bool inherit, uint access);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetUserObjectInformation(IntPtr h, int i, StringBuilder s, int n, out int need);
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
+    [StructLayout(LayoutKind.Sequential)] struct KBD { public uint vk, sc, flags, time; public IntPtr extra; }
+    [StructLayout(LayoutKind.Sequential)] struct MSE { public int x, y; public uint data, flags, time; public IntPtr extra; }
+
+    static StreamWriter log;
+    static HookProc keyHook, mouseHook;
+
+    static void Log(string json) {
+        lock (log) { log.WriteLine(json); log.Flush(); }
+    }
+
+    [STAThread]
+    static int Main(string[] a) {
+        SetProcessDPIAware();
+        switch (a.Length > 0 ? a[0] : "") {
+            case "window": return Window(a[1], a.Length > 2 && a[2] == "moving");
+            case "find": Console.WriteLine(Find(a[1])); return 0;
+            case "click": return Click(int.Parse(a[1]), int.Parse(a[2]));
+            case "desktop": Console.WriteLine(InputDesktop()); return 0;
+            default: Console.Error.WriteLine("usage: testwin window LOG [moving] | find CLASS | click X Y | desktop"); return 2;
+        }
+    }
+
+    static int Window(string path, bool moving) {
+        log = new StreamWriter(path, true, new UTF8Encoding(false));
+        keyHook = (code, wp, lp) => {
+            if (code >= 0) {
+                var k = (KBD)Marshal.PtrToStructure(lp, typeof(KBD));
+                Log(string.Format("{{\"t\":\"key\",\"vk\":{0},\"sc\":{1},\"ext\":{2},\"up\":{3},\"injected\":{4},\"ms\":{5}}}",
+                    k.vk, k.sc, (k.flags & 1) != 0 ? "true" : "false", (k.flags & 0x80) != 0 ? "true" : "false",
+                    (k.flags & 0x10) != 0 ? "true" : "false", Environment.TickCount));
+            }
+            return CallNextHookEx(IntPtr.Zero, code, wp, lp);
+        };
+        mouseHook = (code, wp, lp) => {
+            if (code >= 0) {
+                var m = (MSE)Marshal.PtrToStructure(lp, typeof(MSE));
+                int msg = wp.ToInt32();
+                string what;
+                switch (msg) {
+                    case 0x200: what = "move"; break;
+                    case 0x201: what = "down 0"; break; case 0x202: what = "up 0"; break;
+                    case 0x204: what = "down 2"; break; case 0x205: what = "up 2"; break;
+                    case 0x207: what = "down 1"; break; case 0x208: what = "up 1"; break;
+                    case 0x20B: what = "down " + ((m.data >> 16) == 1 ? 3 : 4); break;
+                    case 0x20C: what = "up " + ((m.data >> 16) == 1 ? 3 : 4); break;
+                    case 0x20A: what = "wheel " + (short)(m.data >> 16); break;
+                    case 0x20E: what = "hwheel " + (short)(m.data >> 16); break;
+                    default: what = "msg " + msg; break;
+                }
+                Log(string.Format("{{\"t\":\"mouse\",\"what\":\"{0}\",\"x\":{1},\"y\":{2},\"injected\":{3}}}",
+                    what, m.x, m.y, (m.flags & 1) != 0 ? "true" : "false"));
+            }
+            return CallNextHookEx(IntPtr.Zero, code, wp, lp);
+        };
+        IntPtr mod = GetModuleHandle(null);
+        if (SetWindowsHookEx(13, keyHook, mod, 0) == IntPtr.Zero || SetWindowsHookEx(14, mouseHook, mod, 0) == IntPtr.Zero)
+            throw new Exception("SetWindowsHookEx failed");
+        var f = new Canvas(moving);
+        Log(string.Format("{{\"t\":\"ready\",\"pid\":{0}}}", Process.GetCurrentProcess().Id));
+        Application.Run(f);
+        return 0;
+    }
+
+    class Canvas : Form {
+        readonly bool moving;
+        int step;
+        public Canvas(bool moving) {
+            this.moving = moving;
+            Text = "Farsight test window";
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            Bounds = Screen.PrimaryScreen.Bounds;
+            DoubleBuffered = true;
+            if (moving) {
+                var t = new Timer { Interval = 15 };
+                t.Tick += (s, e) => { step++; Invalidate(); };
+                t.Start();
+            }
+        }
+        protected override void OnShown(EventArgs e) { Activate(); }
+        protected override void OnPaint(PaintEventArgs e) {
+            var g = e.Graphics;
+            int w = ClientSize.Width, h = ClientSize.Height;
+            g.FillRectangle(Brushes.Red, 0, 0, w / 2, h / 2);
+            g.FillRectangle(new SolidBrush(Color.FromArgb(0, 255, 0)), w / 2, 0, w - w / 2, h / 2);
+            g.FillRectangle(Brushes.Blue, 0, h / 2, w / 2, h - h / 2);
+            g.FillRectangle(Brushes.White, w / 2, h / 2, w - w / 2, h - h / 2);
+            if (!moving) return;
+            // A block crossing the screen, and the low 24 bits of the time in ms at row
+            // y 300: 48 cells of 16 px from x 96, each bit then its inverse.
+            g.FillRectangle(Brushes.Black, (step * 8) % w, h / 2 - 100, 200, 200);
+            uint t = (uint)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalMilliseconds & 0xffffff;
+            for (int i = 0; i < 48; i++) {
+                bool bit = ((t >> (i % 24)) & 1) != 0;
+                if (i >= 24) bit = !bit;
+                g.FillRectangle(bit ? Brushes.White : Brushes.Black, 96 + i * 16, 296, 16, 16);
+            }
+        }
+        protected override void WndProc(ref Message m) {
+            // WM_CHAR, WM_SYSCHAR.
+            if (log != null && (m.Msg == 0x102 || m.Msg == 0x106))
+                Log(string.Format("{{\"t\":\"char\",\"c\":{0}}}", m.WParam.ToInt64() & 0xffff));
+            base.WndProc(ref m);
+        }
+    }
+
+    static string Text(IntPtr h) {
+        var s = new StringBuilder(1024);
+        GetWindowText(h, s, s.Capacity);
+        return s.ToString().Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n");
+    }
+
+    static string Find(string cls) {
+        var found = new List<string>();
+        IntPtr fg = GetForegroundWindow();
+        EnumWindows((h, _) => {
+            var c = new StringBuilder(256);
+            GetClassName(h, c, c.Capacity);
+            if (c.ToString() != cls) return true;
+            RECT r;
+            GetWindowRect(h, out r);
+            uint pid;
+            GetWindowThreadProcessId(h, out pid);
+            var kids = new List<string>();
+            EnumChildWindows(h, (k, __) => {
+                RECT kr;
+                GetWindowRect(k, out kr);
+                kids.Add(string.Format("{{\"id\":{0},\"text\":\"{1}\",\"rect\":[{2},{3},{4},{5}],\"visible\":{6}}}",
+                    GetDlgCtrlID(k), Text(k), kr.L, kr.T, kr.R, kr.B, IsWindowVisible(k) ? "true" : "false"));
+                return true;
+            }, IntPtr.Zero);
+            found.Add(string.Format("{{\"hwnd\":{0},\"pid\":{1},\"text\":\"{2}\",\"rect\":[{3},{4},{5},{6}],\"visible\":{7},\"topmost\":{8},\"foreground\":{9},\"children\":[{10}]}}",
+                h.ToInt64(), pid, Text(h), r.L, r.T, r.R, r.B, IsWindowVisible(h) ? "true" : "false",
+                (GetWindowLong(h, -20) & 8) != 0 ? "true" : "false", h == fg ? "true" : "false", string.Join(",", kids)));
+            return true;
+        }, IntPtr.Zero);
+        return "[" + string.Join(",", found) + "]";
+    }
+
+    static int Click(int x, int y) {
+        SetCursorPos(x, y);
+        mouse_event(2, 0, 0, 0, IntPtr.Zero);
+        mouse_event(4, 0, 0, 0, IntPtr.Zero);
+        return 0;
+    }
+
+    static string InputDesktop() {
+        IntPtr d = OpenInputDesktop(0, false, 0x0100);
+        if (d == IntPtr.Zero) return "error " + Marshal.GetLastWin32Error();
+        var s = new StringBuilder(256);
+        int need;
+        GetUserObjectInformation(d, 2, s, 512, out need);
+        return s.ToString();
+    }
+}
