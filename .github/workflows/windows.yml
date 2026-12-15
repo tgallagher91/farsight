@@ -1,8 +1,9 @@
 name: windows
 
 on:
+  pull_request:
   push:
-    branches: [windows-tests]
+    branches: [main]
 
 permissions:
   contents: read
