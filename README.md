@@ -1,4 +1,4 @@
-# Farhand
+# Farsight
 
 Self-hosted remote desktop access for Windows.
 
