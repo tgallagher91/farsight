@@ -273,16 +273,7 @@ fn send_sas(console: u32) {
     let Some(send_sas) = (unsafe { system_fn::<SendSas>("sas.dll", c"SendSAS") }) else {
         return log_event("Farsight could not load sas.dll for Ctrl+Alt+Del.");
     };
-    let token = session_token(console);
-    // SAFETY: the signature matches the documented one; impersonation is reverted below.
-    unsafe {
-        let impersonating = token
-            .as_ref()
-            .is_ok_and(|t| ImpersonateLoggedOnUser(t.0).is_ok());
-        send_sas(false.into());
-        if impersonating {
-            let _ = RevertToSelf();
-        }
-    }
+    // SAFETY: the signature matches the documented one.
+    unsafe { send_sas(false.into()) };
     log_event(&format!("Farsight sent Ctrl+Alt+Del to session {console}."));
 }
