@@ -160,7 +160,9 @@ static class TestWin {
         protected override void WndProc(ref Message m) {
             // WM_CHAR, WM_SYSCHAR.
             if (log != null && (m.Msg == 0x102 || m.Msg == 0x106))
-                Log(string.Format("{{\"t\":\"char\",\"c\":{0}}}", m.WParam.ToInt64() & 0xffff));
+                // Key repeats that arrive faster than they are handled come as one message with a count.
+                for (long i = 0; i < (m.LParam.ToInt64() & 0xffff); i++)
+                    Log(string.Format("{{\"t\":\"char\",\"c\":{0}}}", m.WParam.ToInt64() & 0xffff));
             // WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, with the repeat and previous state bits.
             if (log != null && m.Msg >= 0x100 && m.Msg <= 0x105 && m.Msg != 0x102)
                 Log(string.Format("{{\"t\":\"wm\",\"msg\":{0},\"vk\":{1},\"lp\":{2}}}", m.Msg, m.WParam.ToInt64(), m.LParam.ToInt64() & 0xffffffff));

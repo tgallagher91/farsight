@@ -26,6 +26,7 @@ Show 'Input desktop' $(if ($d -ne [IntPtr]::Zero) { ObjName $d } else { "cannot 
 Show 'Screen (metrics)' "$([Probe.Native]::GetSystemMetrics(0))x$([Probe.Native]::GetSystemMetrics(1)), monitors $([Probe.Native]::GetSystemMetrics(80))"
 Show 'User' "$(whoami)"
 Show 'Integrity' ((whoami /groups | Select-String 'Mandatory Label') -replace '\s{2,}.*', '')
+Show 'Account' "SID $([Security.Principal.WindowsIdentity]::GetCurrent().User), FilterAdministratorToken=$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').FilterAdministratorToken), ConsentPromptBehaviorUser=$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').ConsentPromptBehaviorUser)"
 Show 'Admin token' ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $uac = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
 Show 'UAC' "EnableLUA=$($uac.EnableLUA) ConsentPromptBehaviorAdmin=$($uac.ConsentPromptBehaviorAdmin) PromptOnSecureDesktop=$($uac.PromptOnSecureDesktop) SoftwareSASGeneration=$($uac.SoftwareSASGeneration)"

@@ -533,10 +533,16 @@ async function test(measure) {
     for (const want of ["_CON", "_nul.txt", "photogpj.exe", "file.txt_Zone.Identifier", "what______.txt", "trailing"]) assert.ok(arrived.includes(want), `${want} missing`);
     assert.equal(arrived.length, files.length);
     assert.ok(arrived.some((f) => f !== "report.txt" && readFileSync(join(inbox, f), "utf8") === "second"));
+    // Owned as a file the user makes themselves: by the user, or by Administrators when
+    // the user's token is a full administrator's, as on these runners.
+    const mine = join(downloads, `owner-${randomBytes(4).toString("hex")}.txt`);
+    writeFileSync(mine, "x");
+    const expected = ps(`(Get-Acl '${mine}').Owner`);
+    console.log(`the logged-on user's own files are owned by ${expected}; the ui runs at ${ps(`(Get-Process -Id ${rolePid("ui")} -IncludeUserName).UserName`)}`);
     const owner = ps(`Get-ChildItem '${inbox}' | ForEach-Object { (Get-Acl $_.FullName).Owner } | Sort-Object -Unique`);
     const zone = ps(`Get-ChildItem '${inbox}' | ForEach-Object { (Get-Content -Raw -Stream Zone.Identifier $_.FullName) -match 'ZoneId=3' } | Sort-Object -Unique`);
     console.log(`owners: ${owner}; marked as from the internet: ${zone}`);
-    assert.equal(owner.toLowerCase(), ps("[Security.Principal.WindowsIdentity]::GetCurrent().Name").toLowerCase());
+    assert.equal(owner, expected);
     assert.equal(zone, "True");
     await v.disconnect();
   });
@@ -666,12 +672,20 @@ async function test(measure) {
       const done = join(dir, "elevated.txt");
       const script = join(dir, "elevate.ps1");
       writeFileSync(script, `Start-Process cmd.exe -Verb RunAs -ArgumentList '/c', 'whoami /groups > ${done}'\r\n`);
+      // The runner's own account gets no prompt (it is a full administrator), so a second
+      // administrator, whose processes start unelevated, asks for elevation.
+      const admin = "farsight-admin";
+      const adminPass = `Pa-${randomBytes(9).toString("base64url")}7b!`;
+      ps(`New-LocalUser -Name '${admin}' -Password (ConvertTo-SecureString '${adminPass}' -AsPlainText -Force) -AccountNeverExpires | Out-Null; Add-LocalGroupMember -Group Administrators -Member '${admin}'`);
+      ps(`icacls '${dir}' /grant '*S-1-1-0:(OI)(CI)M' | Out-Null`);
       ps(
-        `$a = New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ${script}'; ` +
-          `$p = New-ScheduledTaskPrincipal -UserId '${process.env.USERNAME}' -LogonType Interactive -RunLevel Limited; ` +
-          "Register-ScheduledTask -TaskName FarsightUac -Action $a -Principal $p -Force | Out-Null; Start-ScheduledTask -TaskName FarsightUac",
+        `$c = [pscredential]::new('${admin}', (ConvertTo-SecureString '${adminPass}' -AsPlainText -Force)); ` +
+          `Start-Process powershell.exe -Credential $c -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${script}'`,
       );
-      await until(() => desktop() !== "Default", "the UAC prompt", 20000);
+      await until(() => desktop() !== "Default", "the UAC prompt", 20000).catch((e) => {
+        console.log(`no prompt; the command ${existsSync(done) ? "ran anyway" : "did not run"}`);
+        throw e;
+      });
       await until(async () => !(await quadrantsShown(page)), "the picture of the UAC prompt", 10000);
       await sleep(1500);
       await page.keyboard.press("Alt+KeyY");
@@ -720,6 +734,7 @@ async function test(measure) {
     const before = ps("(Get-Process -Id $PID).SessionId");
     console.log(`tsdiscon: ${JSON.stringify(run("tsdiscon.exe", []))}`);
     await sleep(5000);
+    console.log(run("qwinsta.exe", []).out);
     const hostSession = () => ps(`(Get-Process -Id ${rolePid("host") ?? 0} -ErrorAction SilentlyContinue).SessionId`);
     console.log(`after tsdiscon: host in session ${hostSession()}, job in session ${before}`);
     ps(`schtasks /create /tn FarsightTscon /tr "tscon ${before} /dest:console" /sc once /st 00:00 /ru SYSTEM /f | Out-Null; schtasks /run /tn FarsightTscon | Out-Null`);
