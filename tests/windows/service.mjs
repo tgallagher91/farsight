@@ -463,6 +463,15 @@ async function test(measure) {
     await page.keyboard.up("KeyQ").catch(() => {});
     await page.keyboard.up("ShiftLeft").catch(() => {});
     srv = await server(port, origin, data);
+    // The new server process has forgotten the login, and the agent comes back on its own back-off.
+    await signIn(page, origin);
+    const t = Date.now();
+    await until(async () => {
+      await page.reload();
+      await page.waitForSelector("#machines li");
+      return page.locator(`#machines li.online[data-id="${id}"]`).count();
+    }, "the agent back online", 120000).catch((e) => console.log(e.message));
+    console.log(`the agent was back online ${((Date.now() - t) / 1000).toFixed(1)} s after the server restarted`);
   }
   win?.kill();
 
