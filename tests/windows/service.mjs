@@ -670,8 +670,8 @@ async function test(measure) {
       await checkQuadrants(page, "after Ctrl+Alt+Del and Escape");
 
       // The lock screen: unlocked by typing the password through the viewer.
-      const pw = `Fs${randomBytes(6).toString("hex")}`;
-      ps(`net user ${process.env.USERNAME} ${pw} | Out-Null`);
+      const pw = `Fs9${randomBytes(7).toString("hex")}`;
+      ps(`net user ${process.env.USERNAME} ${pw} | Out-Null; if ($LASTEXITCODE) { throw "net user failed: $LASTEXITCODE" }`);
       run("rundll32.exe", ["user32.dll,LockWorkStation"]);
       await until(() => desktop() !== "Default", "the lock screen", 10000);
       await until(async () => !(await quadrantsShown(page)), "the picture of the lock screen", 10000);
