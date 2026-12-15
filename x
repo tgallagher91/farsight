@@ -47,9 +47,11 @@ case "${1:-}" in
       echo "error: dist/farsight.exe depends on a mingw runtime DLL" >&2
       exit 1
     fi
-    # Delay loaded in crates/agent/build.rs (DELAYED); a direct import would undo that.
-    if grep -qiE '^(d3d11|dxgi|ncrypt|secur32|userenv)\.dll$' <<<"$dlls"; then
-      echo "error: dist/farsight.exe imports a DLL directly that must be delay loaded" >&2
+    # Static imports that tests/windows/dll-planting.ps1 found safe from planting. Anything
+    # else must be delay loaded (DELAYED in crates/agent/build.rs) or tested and added here.
+    other=$(grep -viE '^(advapi32|bcryptprimitives|combase|crypt32|gdi32|kernel32|msvcrt|ntdll|ole32|oleaut32|rpcrt4|shell32|user32|ws2_32|api-ms-win-core-[a-z0-9-]+)\.dll$' <<<"$dlls" || true)
+    if [ -n "$other" ]; then
+      echo "error: dist/farsight.exe imports DLLs that are not on the allowed list: ${other//$'\n'/ }" >&2
       exit 1
     fi
     run cargo about generate --locked --fail --manifest-path crates/agent/Cargo.toml \
