@@ -11,6 +11,7 @@ pub mod ui;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{HANDLE, WIN32_ERROR};
+use windows::Win32::System::Diagnostics::Debug::IMAGE_LOAD_CONFIG_DIRECTORY64;
 use windows::Win32::System::EventLog::{
     EVENTLOG_INFORMATION_TYPE, RegisterEventSourceW, ReportEventW,
 };
@@ -56,9 +57,24 @@ pub fn log_event(text: &str) {
     };
 }
 
-/// Makes `LoadLibrary` search System32 only. The assist exe runs from a downloads folder,
-/// where a planted DLL would otherwise load. This cannot cover the static imports, which
-/// the loader resolves before `main`; those are KnownDLLs or loaded at run time instead.
+/// The image's load configuration. Its `DependentLoadFlags` make the loader resolve the
+/// static imports, and theirs, from System32 only. The assist exe runs from a downloads
+/// folder, and many imports (d3d11, dxgi, crypt32, ncrypt, secur32, userenv and more) are
+/// not KnownDLLs, so a DLL planted beside it would otherwise load before `main`. The GNU
+/// linker points the PE header at this symbol by its name; `./x agent` checks the result.
+#[used]
+#[allow(non_upper_case_globals)]
+#[unsafe(no_mangle)]
+static _load_config_used: IMAGE_LOAD_CONFIG_DIRECTORY64 = {
+    // SAFETY: a plain struct of integers, for which all zeroes is valid and means "unset".
+    let mut c: IMAGE_LOAD_CONFIG_DIRECTORY64 = unsafe { std::mem::zeroed() };
+    c.Size = size_of::<IMAGE_LOAD_CONFIG_DIRECTORY64>() as u32;
+    c.DependentLoadFlags = LOAD_LIBRARY_SEARCH_SYSTEM32.0 as u16;
+    c
+};
+
+/// Makes `LoadLibrary` search System32 only, for DLLs loaded at run time; the static
+/// imports are covered by `_load_config_used`.
 pub fn harden_dll_search() {
     // SAFETY: plain call.
     let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };

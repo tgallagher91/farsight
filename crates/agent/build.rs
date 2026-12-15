@@ -53,6 +53,8 @@ fn resources() {
         .arg(&obj));
     // An object in a static library would be dropped by the linker, so pass it directly.
     println!("cargo::rustc-link-arg-bins={}", obj.display());
+    // Keeps the load configuration in the image; see `_load_config_used` in src/win.
+    println!("cargo::rustc-link-arg-bins=-Wl,--require-defined=_load_config_used");
 }
 
 fn run(cmd: &mut Command) {

@@ -39,6 +39,8 @@ case "${1:-}" in
   agent)
     run cargo build --locked --release -p farsight --target "$win"
     cp "$cache/target/$win/release/farsight.exe" dist/
+    addr=$(run x86_64-w64-mingw32-nm dist/farsight.exe | sed -n 's/ R _load_config_used$//p')
+    run perl crates/agent/load-config.pl dist/farsight.exe "$addr"
     dlls=$(run x86_64-w64-mingw32-objdump -p dist/farsight.exe | sed -n 's/.*DLL Name: //p')
     echo "dist/farsight.exe imports: ${dlls//$'\n'/ }"
     if grep -qiE 'libgcc|libwinpthread|libstdc' <<<"$dlls"; then

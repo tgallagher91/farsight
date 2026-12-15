@@ -72,3 +72,5 @@ jobs:
         run: dist/farsight.exe --version | Out-String
       - name: Capture
         run: tests/windows/capture.ps1
+      - name: DLL planting
+        run: tests/windows/dll-planting.ps1
