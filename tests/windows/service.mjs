@@ -388,9 +388,11 @@ async function test(measure) {
     assert.deepEqual(gotMouse(), wantMouse);
     assert.ok(since(n).filter((m) => m.t === "mouse").every((m) => m.injected), "mouse input is marked injected");
 
-    // Keys: scan code, extended flag and up or down as the hook saw them.
+    // Keys: scan code, extended flag and up or down as the hook saw them. One key first,
+    // so the hook's first call, which is slow, has happened.
     await page.mouse.click(cx, cy);
-    await sleep(300);
+    await page.keyboard.press("ShiftRight");
+    await sleep(500);
     n = mark();
     const keyLog = () => since(n).filter((m) => m.t === "key" && m.vk !== 0xe7);
     const short = (m) => `${m.sc.toString(16)}${m.ext ? "e" : ""}${m.up ? "u" : "d"}`;
@@ -412,7 +414,8 @@ async function test(measure) {
     await page.keyboard.up("KeyB");
     want.push("30d", "30d", "30u");
     await until(() => keyLog().length >= want.length, "the keys", 5000).catch(() => {});
-    assert.deepEqual(keyLog().map(short), want);
+    const wm = () => since(n).filter((m) => m.t === "wm").map((m) => `${m.msg.toString(16)}:${m.vk.toString(16)}`).join(" ");
+    assert.deepEqual(keyLog().map(short), want, `hook: ${keyLog().map(short).join(" ")}; window messages: ${wm()}`);
     assert.ok(keyLog().every((m) => m.injected), "keys are marked injected");
     assert.deepEqual([vkOf("1ed"), vkOf("2ad"), vkOf("45ed"), vkOf("45d")], [0x41, 0xa0, 0x90, 0x13], "virtual keys of A, Shift, NumLock, Pause");
 
@@ -454,7 +457,8 @@ async function test(measure) {
     for (const m of keyLog()) held.set(m.sc, !m.up);
     assert.deepEqual([...held.values()].filter(Boolean), [], `keys still down: ${JSON.stringify(keyLog().map(short))}`);
   });
-  if (srv.exitCode !== null) {
+  // Part 5 stops the server to drop the connection; start it again.
+  if (!children.has(srv)) {
     await page.mouse.up().catch(() => {});
     await page.keyboard.up("KeyQ").catch(() => {});
     await page.keyboard.up("ShiftLeft").catch(() => {});
@@ -473,9 +477,14 @@ async function test(measure) {
       assert.ok(banner[0].topmost, "the banner is topmost");
       assert.ok(banner[0].children.some((c) => c.text.includes(OPERATOR)), "the banner names the operator");
       const [bl, bt, br] = banner[0].rect;
-      const [inBanner] = await pixels(page, [[(bl + br) >> 1, bt + 2]]);
+      let inBanner;
+      const quadrant = () => (inBanner[0] > 200 && inBanner[1] < 60) || (inBanner[1] > 200 && inBanner[0] < 60);
+      await until(async () => {
+        [inBanner] = await pixels(page, [[(bl + br) >> 1, bt + 2]]);
+        return !quadrant();
+      }, "the picture to show the banner over the test window", 5000).catch(() => {});
       console.log(`picture at the banner: ${inBanner}`);
-      assert.ok(!(inBanner[0] > 200 && inBanner[1] < 60) && !(inBanner[1] > 200 && inBanner[0] < 60), "the picture shows the banner over the test window");
+      assert.ok(!quadrant(), "the picture shows the banner over the test window");
       const button = banner[0].children.find((c) => c.id === 202);
       assert.equal(button.text, "Disconnect");
       testwin("click", String((button.rect[0] + button.rect[2]) >> 1), String((button.rect[1] + button.rect[3]) >> 1));
@@ -760,6 +769,7 @@ async function test(measure) {
   });
 
   await part("11. TLS", async () => {
+    if (existsSync(INSTALLED)) run(EXE, ["uninstall"]);
     // A test authority, and certificates for localhost, for another name, and expired.
     const certs = ps(
       `$ca = New-SelfSignedCertificate -Subject 'CN=Farsight Test CA' -KeyUsage CertSign, CRLSign -TextExtension @('2.5.29.19={critical}{text}ca=true') -CertStoreLocation Cert:\\CurrentUser\\My -NotAfter (Get-Date).AddDays(2); ` +
