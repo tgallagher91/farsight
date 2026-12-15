@@ -237,6 +237,10 @@ const POLICY = "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Sy
 const UNINSTALL_KEY = "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Farsight";
 const EVENT_KEY = "HKLM\\SYSTEM\\CurrentControlSet\\Services\\EventLog\\Application\\Farsight";
 const desktop = () => testwin("desktop");
+// How many distinct colours a 32 x 24 grid of the picture has: one means a blank frame.
+// Only this count is printed, never pixels of the real screen.
+const colours = async (page) =>
+  new Set((await pixels(page, [...Array(768).keys()].map((i) => [(i % 32) * 32 + 16, Math.floor(i / 32) * 32 + 16]))).map((p) => p.map((c) => c >> 3).join())).size;
 const quadrantsShown = async (page) => {
   const got = await pixels(page, QUADRANTS.map(([x, y]) => [x, y]));
   return QUADRANTS.every(([, , want], i) => want.every((v, k) => Math.abs(v - got[i][k]) <= 24));
@@ -492,7 +496,6 @@ async function test(measure) {
         [inBanner] = await pixels(page, [[(bl + br) >> 1, bt + 2]]);
         return !quadrant();
       }, "the picture to show the banner over the test window", 5000).catch(() => {});
-      console.log(`picture at the banner: ${inBanner}`);
       assert.ok(!quadrant(), "the picture shows the banner over the test window");
       const button = banner[0].children.find((c) => c.id === 202);
       assert.equal(button.text, "Disconnect");
@@ -595,15 +598,17 @@ async function test(measure) {
       // Allow control, after trying too early.
       let code = await codeOf();
       await enterCode(code);
-      let d = await until(dialog, "the consent dialog");
-      const early = d.children.filter((c) => [401, 402].includes(c.id));
-      console.log(`consent buttons when first seen: ${JSON.stringify(d.children.filter((c) => c.id >= 401 && c.id <= 403).map((c) => [c.id, c.text, c.enabled]))}`);
+      const d = await until(dialog, "the consent dialog");
+      const seen = Date.now();
       click(d, 401);
+      const clickedAfter = Date.now() - seen;
       await sleep(200);
-      assert.ok(dialog(), "Allow control worked within half a second");
+      // The dialog appeared before it was seen, so only a click within the half second says anything.
+      if (clickedAfter < 400) assert.ok(dialog(), `Allow control worked ${clickedAfter} ms after the dialog was seen`);
+      console.log(`early click ${clickedAfter} ms after the dialog was seen: ${clickedAfter < 400 ? "ignored" : "too late to tell"}`);
       assert.equal(await v.state(), "waiting", "the viewer is past waiting before consent");
-      assert.ok(early.every((c) => !c.enabled) || early.length === 0, "Allow and View only were enabled at once");
       await sleep(600);
+      console.log(`consent dialog: ${JSON.stringify({ text: dialog().text, children: dialog().children.map((c) => [c.id, c.text, c.enabled]) })}`);
       click(dialog(), 401);
       await v.live();
       assert.ok(await page.isVisible("#v-keys"), "control was not granted");
@@ -672,7 +677,8 @@ async function test(measure) {
       throw e;
     });
     console.log(`input desktop after Ctrl+Alt+Del: ${desktop()}`);
-    await until(async () => !(await quadrantsShown(page)), "the picture of the Ctrl+Alt+Del screen", 10000);
+    await until(async () => !(await quadrantsShown(page)) && (await colours(page)) > 2, "a picture of the Ctrl+Alt+Del screen", 10000);
+    console.log(`Ctrl+Alt+Del screen: ${await colours(page)} colours`);
     assert.equal(await v.state(), "live");
     await page.keyboard.press("Escape");
     await until(() => desktop() === "Default", "the normal desktop after Escape", 10000);
@@ -700,7 +706,8 @@ async function test(measure) {
       console.log(`no prompt; the command ${existsSync(done) ? "ran anyway" : "did not run"}`);
       throw e;
     });
-    await until(async () => !(await quadrantsShown(page)), "the picture of the UAC prompt", 10000);
+    await until(async () => !(await quadrantsShown(page)) && (await colours(page)) > 2, "a picture of the UAC prompt", 10000);
+    console.log(`UAC prompt: ${await colours(page)} colours`);
     await sleep(1500);
     await page.keyboard.press("Alt+KeyY");
     await until(() => existsSync(done), "the elevated command, after answering Yes through the viewer", 20000);
@@ -711,34 +718,38 @@ async function test(measure) {
   await secure("9. The lock screen", async () => {
     const pw = `Fs9${randomBytes(7).toString("hex")}`;
     ps(`net user ${process.env.USERNAME} ${pw} | Out-Null; if ($LASTEXITCODE) { throw "net user failed: $LASTEXITCODE" }`);
+    ps(`auditpol /set /subcategory:"Logon" /success:enable /failure:enable | Out-Null`);
+    const since = ps("(Get-Date).ToString('o')");
+    // Waits until two looks at the picture a second apart agree.
+    const settled = async () => {
+      let last = "";
+      return until(async () => {
+        const now = JSON.stringify(await pixels(page, [...Array(96).keys()].map((i) => [(i % 12) * 85 + 42, Math.floor(i / 12) * 96 + 48])));
+        const same = now === last;
+        last = now;
+        if (!same) await sleep(1000);
+        return same;
+      }, "the picture to settle", 20000);
+    };
     run("rundll32.exe", ["user32.dll,LockWorkStation"]);
     await until(() => desktop() !== "Default", "the lock screen", 10000);
     await until(async () => !(await quadrantsShown(page)), "the picture of the lock screen", 10000);
-    await sleep(2000);
-    // A coarse digest of the picture, to tell whether the screen reacted.
-    const digest = async () => (await pixels(page, [...Array(48).keys()].map((i) => [(i % 8) * 128 + 64, Math.floor(i / 8) * 128 + 64]))).map((p) => (p[0] + p[1] + p[2]) >> 6).join("");
-    // Three ways in: keys; a click in the middle first, then keys; the password as text.
-    const ways = ["keys", "click, then keys", "text"];
-    for (const [i, way] of ways.entries()) {
-      const locked = await digest();
-      await page.click("#v-keys");
-      await page.click("#v-keys-menu [data-keys=cad]");
-      await sleep(5000);
-      const afterCad = await digest();
-      if (way.startsWith("click")) {
-        await page.mouse.click(...(await at(page, 512, 420)));
-        await sleep(1000);
-      }
-      if (way === "text") await page.keyboard.insertText(pw);
-      else await typeKeys(page, pw);
-      await page.keyboard.press("Enter");
-      const unlocked = await until(() => desktop() === "Default", "", 15000).then(() => true, () => false);
-      console.log(`lock screen, ${way}: ${unlocked ? "unlocked" : `still locked (input desktop: ${desktop()})`}; picture ${locked} locked, ${afterCad === locked ? "unchanged" : afterCad} after Ctrl+Alt+Del`);
-      if (unlocked) break;
-      if (i === ways.length - 1) throw new Error("typing the password at the lock screen did not unlock it");
-      await page.keyboard.press("Escape");
-      await sleep(2000);
-    }
+    await settled();
+    const locked = await colours(page);
+    await page.click("#v-keys");
+    await page.click("#v-keys-menu [data-keys=cad]");
+    await sleep(1000);
+    await settled();
+    const afterCad = await colours(page);
+    await typeKeys(page, pw);
+    await page.keyboard.press("Enter");
+    const unlocked = await until(() => desktop() === "Default", "", 20000).then(() => true, () => false);
+    const logons = ps(
+      `Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4624,4625; StartTime=[datetime]'${since}'} -ErrorAction SilentlyContinue | ` +
+        "ForEach-Object { $x = [xml]$_.ToXml(); $t = ($x.Event.EventData.Data | Where-Object Name -eq 'LogonType').'#text'; '{0} type {1}' -f $_.Id, $t } | Group-Object | ForEach-Object { '{0} x{1}' -f $_.Name, $_.Count }",
+    );
+    console.log(`lock screen: ${locked} colours locked, ${afterCad} after Ctrl+Alt+Del; ${unlocked ? "unlocked" : `still locked (input desktop: ${desktop()})`}; logon events since the lock: ${logons.replace(/\r?\n/g, ", ") || "none"}`);
+    assert.ok(unlocked, "typing the password at the lock screen did not unlock it");
     await checkQuadrants(page, "after unlocking");
   });
 

@@ -1,6 +1,7 @@
 # DLL planting: a DLL put beside a downloaded farsight.exe must not load in place of the
-# System32 one. Three commands load what the agent needs: --version, a screen capture,
-# and an install that starts a TLS handshake with a listener that never answers it. For
+# System32 one. Four commands load what the agent needs: --version, a screen capture, an
+# install that starts a TLS handshake with a listener that never answers it, and assist
+# mode as a downloaded exe starts, which waits in its window for a server address. For
 # each DLL they load from System32 that is not listed as a KnownDLL, the test plants a
 # DLL of that name, with none of the expected exports, beside the exe. If the loader
 # took it, the command could not run as it does without it. The agent built without
@@ -37,6 +38,7 @@ $commands = [ordered]@{
     version = '--version'
     capture = 'selftest-capture'
     tls     = "install --server https://127.0.0.1:$port --token 0123456789abcdef0123456789abcdef"
+    assist  = ''
 }
 if (Test-Path "$env:ProgramFiles\Farsight") { throw 'Farsight is already installed' }
 
@@ -57,8 +59,13 @@ function Run($file, $arguments, [switch]$modules) {
             $loaded = $p.Modules | Where-Object { $_.FileName -and (Split-Path $_.FileName) -eq $sys } | ForEach-Object { $_.ModuleName.ToLower() }
         }
     }
+    # Assist mode does not finish: still running after 3 s is its success.
+    if (-not $arguments -and -not $p.WaitForExit(3000)) {
+        $p.Kill()
+        return [pscustomobject]@{ Code = 'running'; Out = ''; Loaded = $loaded }
+    }
     if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "$file $arguments did not finish" }
-    [pscustomobject]@{ Code = $p.ExitCode; Out = ($out.Result + $err.Result).Trim(); Loaded = $loaded }
+    [pscustomobject]@{ Code = "$($p.ExitCode)"; Out = ($out.Result + $err.Result).Trim(); Loaded = $loaded }
 }
 
 $known = $(
@@ -75,7 +82,7 @@ foreach ($kind in 'fixed', 'unfixed') {
         $loaded += $base[$c].Loaded
         "$kind, $c, nothing planted: exit $($base[$c].Code): $($base[$c].Out -replace '\s+', ' ')"
     }
-    if ($base.version.Code -ne 0 -or $base.capture.Out -notmatch 'frames [1-9]' -or $base.tls.Code -ne 1) {
+    if ($base.version.Code -ne 0 -or $base.capture.Out -notmatch 'frames [1-9]' -or $base.tls.Code -ne 1 -or $base.assist.Code -ne 'running') {
         throw "$kind farsight.exe does not run as expected with nothing planted"
     }
     $names = $loaded | Sort-Object -Unique | Where-Object { $_ -notin $known }
@@ -90,7 +97,9 @@ foreach ($kind in 'fixed', 'unfixed') {
         Copy-Item "$sys\$bait" "$dir\$name"
         foreach ($c in $commands.Keys) {
             $r = Run "$dir\farsight.exe" $commands[$c]
-            if ($r.Code -ne $base[$c].Code) { $results[$kind] += '{0} in {1} (exit {2:x8})' -f $name, $c, $r.Code }
+            # Capture timings vary; the other commands must say exactly what they said before.
+            $same = $r.Code -eq $base[$c].Code -and ($c -eq 'capture' -or $r.Out -eq $base[$c].Out)
+            if (-not $same) { $results[$kind] += '{0} in {1} (exit {2})' -f $name, $c, $r.Code }
         }
         Remove-Item -Recurse -Force $dir
     }

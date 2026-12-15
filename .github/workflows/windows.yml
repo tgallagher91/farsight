@@ -10,6 +10,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       FARSIGHT_IMAGE: farsight-build:ci
       XDG_CACHE_HOME: ${{ github.workspace }}/.cache
@@ -29,8 +30,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/farsight
-          key: windows-build-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'docker/build.Dockerfile') }}-${{ github.sha }}
-          restore-keys: windows-build-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'docker/build.Dockerfile') }}-
+          key: windows-build-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'docker/build.Dockerfile') }}
       - run: ./x windows
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -51,6 +51,7 @@ jobs:
       matrix:
         os: [windows-2022, windows-2025]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh
