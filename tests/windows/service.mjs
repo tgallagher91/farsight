@@ -648,93 +648,99 @@ async function test(measure) {
 
   if (measure) await part("13. Measurements", () => measureAll(page, v, id, key));
 
-  await part("9. The secure desktop", async () => {
-    const w = await window("secure");
-    try {
-      await v.connect(id, key);
-      await v.live();
-      await checkQuadrants(page, "before");
-
-      // Ctrl+Alt+Del through SendSAS, then Escape back.
-      await page.click("#v-keys");
-      await page.click("#v-keys-menu [data-keys=cad]");
-      await until(() => desktop() !== "Default", "the secure desktop after Ctrl+Alt+Del", 10000).catch((e) => {
-        console.log(ps("Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Farsight'} -MaxEvents 10 | ForEach-Object { '{0} {1}' -f $_.TimeCreated.ToString('HH:mm:ss'), $_.Message }"));
-        throw e;
-      });
-      console.log(`input desktop after Ctrl+Alt+Del: ${desktop()}`);
-      await until(async () => !(await quadrantsShown(page)), "the picture of the Ctrl+Alt+Del screen", 10000);
-      assert.equal(await v.state(), "live");
-      await page.keyboard.press("Escape");
-      await until(() => desktop() === "Default", "the normal desktop after Escape", 10000);
-      await checkQuadrants(page, "after Ctrl+Alt+Del and Escape");
-
-      // The lock screen: unlocked by typing the password through the viewer.
-      const pw = `Fs9${randomBytes(7).toString("hex")}`;
-      ps(`net user ${process.env.USERNAME} ${pw} | Out-Null; if ($LASTEXITCODE) { throw "net user failed: $LASTEXITCODE" }`);
-      run("rundll32.exe", ["user32.dll,LockWorkStation"]);
-      await until(() => desktop() !== "Default", "the lock screen", 10000);
-      await until(async () => !(await quadrantsShown(page)), "the picture of the lock screen", 10000);
-      await sleep(2000);
-      // A coarse digest of the picture, to tell whether the screen reacted.
-      const digest = async () => (await pixels(page, [...Array(48).keys()].map((i) => [(i % 8) * 128 + 64, Math.floor(i / 8) * 128 + 64]))).map((p) => (p[0] + p[1] + p[2]) >> 6).join("");
-      for (let attempt = 1; ; attempt++) {
-        const locked = await digest();
-        await page.click("#v-keys");
-        await page.click("#v-keys-menu [data-keys=cad]");
-        await sleep(5000);
-        const afterCad = await digest();
-        // The second attempt types the password as text, the others as keys.
-        if (attempt === 2) await page.keyboard.insertText(pw);
-        else await typeKeys(page, pw);
-        await sleep(1000);
-        const typed = await digest();
-        console.log(`lock screen, attempt ${attempt}: picture ${locked} locked, ${afterCad === locked ? "unchanged" : afterCad} after Ctrl+Alt+Del, ${typed === afterCad ? "unchanged" : typed} after typing`);
-        await page.keyboard.press("Enter");
-        const unlocked = await until(() => desktop() === "Default", "", 15000).then(() => true, () => false);
-        console.log(`lock screen, attempt ${attempt}: ${unlocked ? "unlocked" : `still locked, input desktop ${desktop()}`}`);
-        if (unlocked) break;
-        if (attempt === 3) throw new Error("typing the password at the lock screen did not unlock it");
-        await page.keyboard.press("Escape");
-        await sleep(2000);
+  // Part 9 in three, with the lock screen last: if it stays locked, nothing else can show.
+  const secure = (name, fn) =>
+    part(name, async () => {
+      const w = await window("secure");
+      try {
+        await v.connect(id, key);
+        await v.live();
+        await checkQuadrants(page, "before");
+        await fn();
+        assert.equal(await v.state(), "live", "the session did not survive");
+        await v.disconnect();
+      } finally {
+        w.kill();
       }
-      assert.equal(await v.state(), "live", "the session did not survive the lock screen");
-      await checkQuadrants(page, "after unlocking");
+    });
 
-      // A UAC prompt on the secure desktop, answered through the viewer.
-      ps(`Set-ItemProperty '${POLICY.replace("HKLM", "HKLM:")}' ConsentPromptBehaviorAdmin 2`);
-      const dir = "C:\\Users\\Public\\farsight-test";
-      mkdirSync(dir, { recursive: true });
-      const done = join(dir, "elevated.txt");
-      const script = join(dir, "elevate.ps1");
-      writeFileSync(script, `Start-Process cmd.exe -Verb RunAs -ArgumentList '/c', 'whoami /groups > ${done}'\r\n`);
-      // The runner's own account gets no prompt (it is a full administrator), so a second
-      // administrator, whose processes start unelevated, asks for elevation.
-      const admin = "farsight-admin";
-      const adminPass = `Pa-${randomBytes(9).toString("base64url")}7b!`;
-      ps(`New-LocalUser -Name '${admin}' -Password (ConvertTo-SecureString '${adminPass}' -AsPlainText -Force) -AccountNeverExpires | Out-Null; Add-LocalGroupMember -Group Administrators -Member '${admin}'`);
-      ps(`icacls '${dir}' /grant '*S-1-1-0:(OI)(CI)M' | Out-Null`);
-      ps(
-        `$c = [pscredential]::new('${admin}', (ConvertTo-SecureString '${adminPass}' -AsPlainText -Force)); ` +
-          `Start-Process powershell.exe -Credential $c -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${script}'`,
-      );
-      await until(() => desktop() !== "Default", "the UAC prompt", 20000).catch((e) => {
-        console.log(`no prompt; the command ${existsSync(done) ? "ran anyway" : "did not run"}`);
-        throw e;
-      });
-      await until(async () => !(await quadrantsShown(page)), "the picture of the UAC prompt", 10000);
-      await sleep(1500);
-      await page.keyboard.press("Alt+KeyY");
-      await until(() => existsSync(done), "the elevated command, after answering Yes through the viewer", 20000);
-      console.log(`the prompt's command ran: ${/High Mandatory Level/.test(readFileSync(done, "latin1")) ? "elevated" : "not elevated"}`);
-      await until(() => desktop() === "Default", "the desktop after the prompt", 10000);
-      assert.equal(await v.state(), "live");
-      await v.disconnect();
-    } finally {
-      w.kill();
-    }
+  await secure("9. Ctrl+Alt+Del through SendSAS", async () => {
+    await page.click("#v-keys");
+    await page.click("#v-keys-menu [data-keys=cad]");
+    await until(() => desktop() !== "Default", "the secure desktop after Ctrl+Alt+Del", 10000).catch((e) => {
+      console.log(ps("Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Farsight'} -MaxEvents 10 | ForEach-Object { '{0} {1}' -f $_.TimeCreated.ToString('HH:mm:ss'), $_.Message }"));
+      throw e;
+    });
+    console.log(`input desktop after Ctrl+Alt+Del: ${desktop()}`);
+    await until(async () => !(await quadrantsShown(page)), "the picture of the Ctrl+Alt+Del screen", 10000);
+    assert.equal(await v.state(), "live");
+    await page.keyboard.press("Escape");
+    await until(() => desktop() === "Default", "the normal desktop after Escape", 10000);
+    await checkQuadrants(page, "after Ctrl+Alt+Del and Escape");
   });
 
+  await secure("9. A UAC prompt", async () => {
+    ps(`Set-ItemProperty '${POLICY.replace("HKLM", "HKLM:")}' ConsentPromptBehaviorAdmin 2`);
+    const dir = "C:\\Users\\Public\\farsight-test";
+    mkdirSync(dir, { recursive: true });
+    const done = join(dir, "elevated.txt");
+    const script = join(dir, "elevate.ps1");
+    writeFileSync(script, `Start-Process cmd.exe -Verb RunAs -ArgumentList '/c', 'whoami /groups > ${done}'\r\n`);
+    // The runner's own account gets no prompt (it is a full administrator), so a second
+    // administrator, whose processes start unelevated, asks for elevation.
+    const admin = "farsight-admin";
+    const adminPass = `Pa-${randomBytes(9).toString("base64url")}7b!`;
+    ps(`New-LocalUser -Name '${admin}' -Password (ConvertTo-SecureString '${adminPass}' -AsPlainText -Force) -AccountNeverExpires | Out-Null; Add-LocalGroupMember -Group Administrators -Member '${admin}'`);
+    ps(`icacls '${dir}' /grant '*S-1-1-0:(OI)(CI)M' | Out-Null`);
+    ps(
+      `$c = [pscredential]::new('${admin}', (ConvertTo-SecureString '${adminPass}' -AsPlainText -Force)); ` +
+        `Start-Process powershell.exe -Credential $c -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${script}'`,
+    );
+    await until(() => desktop() !== "Default", "the UAC prompt", 20000).catch((e) => {
+      console.log(`no prompt; the command ${existsSync(done) ? "ran anyway" : "did not run"}`);
+      throw e;
+    });
+    await until(async () => !(await quadrantsShown(page)), "the picture of the UAC prompt", 10000);
+    await sleep(1500);
+    await page.keyboard.press("Alt+KeyY");
+    await until(() => existsSync(done), "the elevated command, after answering Yes through the viewer", 20000);
+    console.log(`the prompt's command ran: ${/High Mandatory Level/.test(readFileSync(done, "latin1")) ? "elevated" : "not elevated"}`);
+    await until(() => desktop() === "Default", "the desktop after the prompt", 10000);
+  });
+
+  await secure("9. The lock screen", async () => {
+    const pw = `Fs9${randomBytes(7).toString("hex")}`;
+    ps(`net user ${process.env.USERNAME} ${pw} | Out-Null; if ($LASTEXITCODE) { throw "net user failed: $LASTEXITCODE" }`);
+    run("rundll32.exe", ["user32.dll,LockWorkStation"]);
+    await until(() => desktop() !== "Default", "the lock screen", 10000);
+    await until(async () => !(await quadrantsShown(page)), "the picture of the lock screen", 10000);
+    await sleep(2000);
+    // A coarse digest of the picture, to tell whether the screen reacted.
+    const digest = async () => (await pixels(page, [...Array(48).keys()].map((i) => [(i % 8) * 128 + 64, Math.floor(i / 8) * 128 + 64]))).map((p) => (p[0] + p[1] + p[2]) >> 6).join("");
+    // Three ways in: keys; a click in the middle first, then keys; the password as text.
+    const ways = ["keys", "click, then keys", "text"];
+    for (const [i, way] of ways.entries()) {
+      const locked = await digest();
+      await page.click("#v-keys");
+      await page.click("#v-keys-menu [data-keys=cad]");
+      await sleep(5000);
+      const afterCad = await digest();
+      if (way.startsWith("click")) {
+        await page.mouse.click(...(await at(page, 512, 420)));
+        await sleep(1000);
+      }
+      if (way === "text") await page.keyboard.insertText(pw);
+      else await typeKeys(page, pw);
+      await page.keyboard.press("Enter");
+      const unlocked = await until(() => desktop() === "Default", "", 15000).then(() => true, () => false);
+      console.log(`lock screen, ${way}: ${unlocked ? "unlocked" : `still locked (input desktop: ${desktop()})`}; picture ${locked} locked, ${afterCad === locked ? "unchanged" : afterCad} after Ctrl+Alt+Del`);
+      if (unlocked) break;
+      if (i === ways.length - 1) throw new Error("typing the password at the lock screen did not unlock it");
+      await page.keyboard.press("Escape");
+      await sleep(2000);
+    }
+    await checkQuadrants(page, "after unlocking");
+  });
 
   await part("10. Service life", async () => {
     await v.connect(id, key);
