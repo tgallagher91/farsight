@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Farsight</title>
+<p id="status">Farsight viewer: not built yet.</p>
+<script type="module">
+  import init, { version } from "./pkg/farsight_proto.js";
+  await init();
+  document.getElementById("status").textContent = `Farsight viewer, protocol ${version()}`;
+</script>
+</html>

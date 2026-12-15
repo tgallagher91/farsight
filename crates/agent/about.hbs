@@ -1,0 +1,14 @@
+Third-party licences for farsight.exe
+
+farsight.exe contains the Rust crates below, libvpx, and the mingw-w64 runtime.
+The Rust standard library's licences are in THIRD-PARTY-LICENSES-rust-std.html.
+{{#each licenses}}
+
+================================================================================
+{{name}}, used by:
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

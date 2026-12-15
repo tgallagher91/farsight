@@ -1,0 +1,7 @@
+# cargo-about: licences of the crates linked into farsight.exe. ./x agent fails on any other.
+# Apache-2.0 first: it needs only its own text, while MIT needs each crate's copyright
+# line, which cargo-about cannot find in the windows crates' files.
+accepted = ["Apache-2.0", "MIT", "Unicode-3.0", "BSD-3-Clause"]
+targets = ["x86_64-pc-windows-gnu"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

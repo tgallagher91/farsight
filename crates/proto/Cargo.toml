@@ -1,0 +1,31 @@
+[package]
+name = "farsight-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# JavaScript exports for the viewer.
+wasm = ["dep:wasm-bindgen"]
+# Also exports the agent side of the handshake, only for the Node test.
+test-agent = ["wasm"]
+
+[dependencies]
+base64 = "0.23.1"
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+curve25519-dalek = "5.1.0"
+ed25519-dalek = "3.0.0"
+getrandom = "0.4.4"
+hkdf = "0.13.0"
+hmac = { version = "0.13.0", features = ["zeroize"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = { version = "0.11.3", features = ["zeroize"] }
+# Prerelease: the same code as 0.4.0 built on curve25519-dalek 5, which ed25519-dalek 3 also uses.
+spake2 = { version = "=0.5.0-pre.0", features = ["getrandom"] }
+# Must match the wasm-bindgen-cli version in docker/build.Dockerfile.
+wasm-bindgen = { version = "=0.2.130", optional = true }
+zeroize = "1.9.2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4.4", features = ["wasm_js"] }
