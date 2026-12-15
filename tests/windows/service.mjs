@@ -50,8 +50,12 @@ function start(name, file, args, env = {}) {
   return c;
 }
 
+// Without PowerShell 7's module path, which breaks Windows PowerShell's modules.
+const env = { ...process.env };
+delete env.PSModulePath;
+
 function run(file, args, opts = {}) {
-  const r = spawnSync(file, args, { encoding: "utf8", windowsHide: true, timeout: 120000, ...opts });
+  const r = spawnSync(file, args, { encoding: "utf8", windowsHide: true, timeout: 120000, env, ...opts });
   return { code: r.status, out: `${r.stdout ?? ""}${r.stderr ?? ""}`.trim() };
 }
 

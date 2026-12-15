@@ -52,7 +52,10 @@ function Run($file, $arguments, [switch]$modules) {
     $loaded = @()
     if ($modules) {
         Start-Sleep -Milliseconds 1000
-        $loaded = $p.Modules | Where-Object { (Split-Path $_.FileName) -eq $sys } | ForEach-Object { $_.ModuleName.ToLower() }
+        # A command that has already finished, like --version, loads less than capture.
+        if (-not $p.HasExited) {
+            $loaded = $p.Modules | Where-Object { $_.FileName -and (Split-Path $_.FileName) -eq $sys } | ForEach-Object { $_.ModuleName.ToLower() }
+        }
     }
     if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "$file $arguments did not finish" }
     [pscustomobject]@{ Code = $p.ExitCode; Out = ($out.Result + $err.Result).Trim(); Loaded = $loaded }
