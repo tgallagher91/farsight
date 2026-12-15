@@ -186,6 +186,18 @@ async function checkQuadrants(page, label) {
   console.log(`${label}: canvas shows ${got.map((c) => c.join(",")).join(" ")}`);
 }
 
+// Sets the clipboard, retrying while another program has it open, and says who that was.
+async function setClipboard(text) {
+  for (let i = 0; ; i++) {
+    const r = run("powershell.exe", ["-NoProfile", "-Command", `Set-Clipboard -Value '${text}'`]);
+    if (r.code === 0) return;
+    const owner = testwin("clipowner");
+    console.log(`Set-Clipboard failed (${r.out.split("\n")[0].trim()}); clipboard held by: ${owner}`);
+    if (i === 20) throw new Error(`the clipboard stayed unavailable; held by ${owner}`);
+    await sleep(250);
+  }
+}
+
 const installedConfig = () => JSON.parse(ps(`Get-Content -Raw '${join(INSTALLED, "config.json")}'`));
 const services = () => ps("Get-CimInstance Win32_Process -Filter \"Name='farsight.exe'\" | ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.CommandLine }");
 function rolePid(role) {
@@ -205,7 +217,8 @@ function asUser(user, pass, script) {
     `$c = [pscredential]::new('${user}', (ConvertTo-SecureString '${pass}' -AsPlainText -Force)); ` +
       `Start-Process powershell.exe -Credential $c -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${file}'`,
   );
-  return readFileSync(out, "utf8").replace(/^\uFEFF/, "").trim();
+  const b = readFileSync(out);
+  return (b[0] === 0xff && b[1] === 0xfe ? b.toString("utf16le", 2) : b.toString("utf8")).replace(/^\uFEFF/, "").trim();
 }
 
 const failures = [];
@@ -412,7 +425,8 @@ async function test(measure) {
     await until(() => chars().length >= units.length, "the text", 5000).catch(() => {});
     assert.deepEqual(chars(), units);
     const letters = win.log().filter((m) => m.t === "char" && /[aAb]/.test(String.fromCharCode(m.c))).map((m) => String.fromCharCode(m.c)).join("");
-    assert.ok(letters.startsWith("aAbb"), `letters typed into the elevated test window: ${letters}`);
+    const bMessages = win.log().filter((m) => m.t === "wm" && m.vk === 0x42).map((m) => `${m.msg.toString(16)}:${m.lp.toString(16)}`);
+    assert.ok(letters.startsWith("aAbb"), `letters typed into the elevated test window: ${letters}; window messages for B: ${bMessages}`);
 
     // AltGr, Print Screen and the Windows key, which can move the focus, come last.
     n = mark();
@@ -480,13 +494,13 @@ async function test(measure) {
   });
 
   await part("7. Clipboard and files", async () => {
-    ps("Set-Clipboard -Value 'copied before the session'");
+    await setClipboard("copied before the session");
     await v.connect(id, key);
     await v.live();
     await sleep(1500);
     await page.click("#v-clip");
     assert.equal(await page.inputValue("#v-clip-remote"), "", "clipboard text from before the session was sent");
-    ps("Set-Clipboard -Value 'from the machine'");
+    await setClipboard("from the machine");
     await page.waitForFunction(() => document.getElementById("v-clip-remote").value === "from the machine", null, { timeout: 10000 });
     await page.fill("#v-clip-local", "from the operator");
     await page.click("#v-clip-send");
@@ -499,7 +513,7 @@ async function test(measure) {
     );
     await sleep(2000);
     assert.equal(await page.inputValue("#v-clip-remote"), "from the machine", "text marked as excluded was sent");
-    ps("Set-Clipboard -Value 'after the excluded text'");
+    await setClipboard("after the excluded text");
     await page.waitForFunction(() => document.getElementById("v-clip-remote").value === "after the excluded text", null, { timeout: 10000 });
     await page.keyboard.press("Escape");
 
@@ -601,7 +615,7 @@ async function test(measure) {
       assist = find("FarsightAssist")[0];
       testwin("send", String(assist.hwnd), String(0x10), "0");
       await until(async () => (await v.state()) !== "live", "the session to end when the window closes");
-      await until(() => !ps(`Get-Process -Id ${assist.pid} -ErrorAction SilentlyContinue`), "the assist process to exit");
+      await until(() => run("powershell.exe", ["-NoProfile", "-Command", `Get-Process -Id ${assist.pid}`]).code !== 0, "the assist process to exit");
     } finally {
       w.kill();
       ps(`Get-CimInstance Win32_Process -Filter "Name='farsight.exe'" | Where-Object { $_.CommandLine -notmatch ' (service|host|ui)\\s*$' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`);
@@ -618,7 +632,10 @@ async function test(measure) {
       // Ctrl+Alt+Del through SendSAS, then Escape back.
       await page.click("#v-keys");
       await page.click("#v-keys-menu [data-keys=cad]");
-      await until(() => desktop() !== "Default", "the secure desktop after Ctrl+Alt+Del", 10000);
+      await until(() => desktop() !== "Default", "the secure desktop after Ctrl+Alt+Del", 10000).catch((e) => {
+        console.log(ps("Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Farsight'} -MaxEvents 10 | ForEach-Object { '{0} {1}' -f $_.TimeCreated.ToString('HH:mm:ss'), $_.Message }"));
+        throw e;
+      });
       console.log(`input desktop after Ctrl+Alt+Del: ${desktop()}`);
       await until(async () => !(await quadrantsShown(page)), "the picture of the Ctrl+Alt+Del screen", 10000);
       assert.equal(await v.state(), "live");
@@ -701,7 +718,7 @@ async function test(measure) {
 
     // Switch the console to another session and back.
     const before = ps("(Get-Process -Id $PID).SessionId");
-    run("tsdiscon.exe", []);
+    console.log(`tsdiscon: ${JSON.stringify(run("tsdiscon.exe", []))}`);
     await sleep(5000);
     const hostSession = () => ps(`(Get-Process -Id ${rolePid("host") ?? 0} -ErrorAction SilentlyContinue).SessionId`);
     console.log(`after tsdiscon: host in session ${hostSession()}, job in session ${before}`);
@@ -757,18 +774,20 @@ async function test(measure) {
     const page2 = await ctx.newPage();
     await signIn(page2, terminators.good);
     const token = await enrolToken(page2, terminators.good);
-    const attempt = (label, url) => {
-      const r = run(EXE, ["install", "--server", url, "--token", token]);
-      console.log(`${label}: exit ${r.code}: ${r.out}`);
-      return r;
+    // Not spawnSync: the TLS terminators run on this process's event loop.
+    const attempt = async (label, url) => {
+      const c = start(label, EXE, ["install", "--server", url, "--token", token]);
+      const code = await c.exited;
+      console.log(`${label}: exit ${code}: ${c.out.trim()}`);
+      return code;
     };
     try {
-      assert.equal(attempt("authority not trusted", terminators.good).code, 1);
+      assert.equal(await attempt("authority not trusted", terminators.good), 1);
       ps(`Import-Certificate -FilePath '${tmp}\\ca.cer' -CertStoreLocation Cert:\\LocalMachine\\Root | Out-Null`);
-      assert.equal(attempt("wrong host name", terminators.wrong).code, 1);
-      assert.equal(attempt("expired", terminators.expired).code, 1);
+      assert.equal(await attempt("wrong host name", terminators.wrong), 1);
+      assert.equal(await attempt("expired", terminators.expired), 1);
       assert.ok(!existsSync(INSTALLED), "a refused server changed something");
-      assert.equal(attempt("trusted", terminators.good).code, 0);
+      assert.equal(await attempt("trusted", terminators.good), 0);
       const tlsId = installedConfig().machine;
       await page2.goto(terminators.good);
       await page2.waitForSelector(`#machines li.online[data-id="${tlsId}"]`, { timeout: 30000 });
@@ -788,7 +807,6 @@ async function test(measure) {
 
 // Frame rate, delay and CPU with a moving test window, then with a still one.
 async function measureAll(page, v, id, key) {
-  step("13. Measurements");
   await page.addInitScript(() => {
     const draw = CanvasRenderingContext2D.prototype.drawImage;
     window.drawn = [];

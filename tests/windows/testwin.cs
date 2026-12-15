@@ -8,6 +8,7 @@
 //   testwin desktop          Prints the name of the input desktop, or the error.
 //   testwin send HWND MSG WP Sends a window message and prints the result.
 //   testwin readconsole FILE Writes the text of the console it runs in to FILE.
+//   testwin clipowner        Prints the process that has the clipboard open, if any.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -39,6 +40,7 @@ static class TestWin {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetUserObjectInformation(IntPtr h, int i, StringBuilder s, int n, out int need);
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr GetOpenClipboardWindow();
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr wp, IntPtr lp);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateFile(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
     [DllImport("kernel32.dll")] static extern bool GetConsoleScreenBufferInfo(IntPtr h, out CSBI info);
@@ -68,6 +70,13 @@ static class TestWin {
                 Console.WriteLine(SendMessage(new IntPtr(long.Parse(a[1])), uint.Parse(a[2]), new IntPtr(long.Parse(a[3])), IntPtr.Zero).ToInt64());
                 return 0;
             case "readconsole": return ReadConsole(a[1]);
+            case "clipowner": {
+                IntPtr h = GetOpenClipboardWindow();
+                uint pid = 0;
+                if (h != IntPtr.Zero) GetWindowThreadProcessId(h, out pid);
+                Console.WriteLine(h == IntPtr.Zero ? "none" : pid + " " + Process.GetProcessById((int)pid).ProcessName);
+                return 0;
+            }
             default: Console.Error.WriteLine("usage: testwin window LOG [moving] | find CLASS | click X Y | desktop | send HWND MSG WP | readconsole FILE"); return 2;
         }
     }
@@ -152,6 +161,9 @@ static class TestWin {
             // WM_CHAR, WM_SYSCHAR.
             if (log != null && (m.Msg == 0x102 || m.Msg == 0x106))
                 Log(string.Format("{{\"t\":\"char\",\"c\":{0}}}", m.WParam.ToInt64() & 0xffff));
+            // WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, with the repeat and previous state bits.
+            if (log != null && m.Msg >= 0x100 && m.Msg <= 0x105 && m.Msg != 0x102)
+                Log(string.Format("{{\"t\":\"wm\",\"msg\":{0},\"vk\":{1},\"lp\":{2}}}", m.Msg, m.WParam.ToInt64(), m.LParam.ToInt64() & 0xffffffff));
             base.WndProc(ref m);
         }
     }
