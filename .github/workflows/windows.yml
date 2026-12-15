@@ -72,11 +72,13 @@ jobs:
       - name: Version
         run: dist/farsight.exe --version | Out-String
       - name: Capture
+        if: ${{ !cancelled() }}
         run: tests/windows/capture.ps1
-      - name: Service, viewer and input
-        run: |
-          npm ci --prefix tests/e2e --no-audit --no-fund --loglevel=error
-          node tests/windows/service.mjs measure
       - name: DLL planting
         if: ${{ !cancelled() }}
         run: tests/windows/dll-planting.ps1
+      - name: Service, viewer and input
+        if: ${{ !cancelled() }}
+        run: |
+          npm ci --prefix tests/e2e --no-audit --no-fund --loglevel=error
+          node tests/windows/service.mjs measure

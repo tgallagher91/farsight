@@ -6,6 +6,8 @@
 //   testwin find CLASS       Prints the top-level windows of that class as JSON.
 //   testwin click X Y        Clicks there with the local mouse.
 //   testwin desktop          Prints the name of the input desktop, or the error.
+//   testwin send HWND MSG WP Sends a window message and prints the result.
+//   testwin readconsole FILE Writes the text of the console it runs in to FILE.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -36,6 +38,12 @@ static class TestWin {
     [DllImport("user32.dll", SetLastError = true)] static extern IntPtr OpenInputDesktop(uint f, bool inherit, uint access);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetUserObjectInformation(IntPtr h, int i, StringBuilder s, int n, out int need);
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr wp, IntPtr lp);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateFile(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll")] static extern bool GetConsoleScreenBufferInfo(IntPtr h, out CSBI info);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool ReadConsoleOutputCharacter(IntPtr h, StringBuilder s, uint len, uint coord, out uint read);
+    [StructLayout(LayoutKind.Sequential)] struct CSBI { public short w, h, cx, cy, attr, l, t, r, b, mx, my; }
 
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
     [StructLayout(LayoutKind.Sequential)] struct KBD { public uint vk, sc, flags, time; public IntPtr extra; }
@@ -56,7 +64,11 @@ static class TestWin {
             case "find": Console.WriteLine(Find(a[1])); return 0;
             case "click": return Click(int.Parse(a[1]), int.Parse(a[2]));
             case "desktop": Console.WriteLine(InputDesktop()); return 0;
-            default: Console.Error.WriteLine("usage: testwin window LOG [moving] | find CLASS | click X Y | desktop"); return 2;
+            case "send":
+                Console.WriteLine(SendMessage(new IntPtr(long.Parse(a[1])), uint.Parse(a[2]), new IntPtr(long.Parse(a[3])), IntPtr.Zero).ToInt64());
+                return 0;
+            case "readconsole": return ReadConsole(a[1]);
+            default: Console.Error.WriteLine("usage: testwin window LOG [moving] | find CLASS | click X Y | desktop | send HWND MSG WP | readconsole FILE"); return 2;
         }
     }
 
@@ -165,8 +177,8 @@ static class TestWin {
             EnumChildWindows(h, (k, __) => {
                 RECT kr;
                 GetWindowRect(k, out kr);
-                kids.Add(string.Format("{{\"id\":{0},\"text\":\"{1}\",\"rect\":[{2},{3},{4},{5}],\"visible\":{6}}}",
-                    GetDlgCtrlID(k), Text(k), kr.L, kr.T, kr.R, kr.B, IsWindowVisible(k) ? "true" : "false"));
+                kids.Add(string.Format("{{\"id\":{0},\"text\":\"{1}\",\"rect\":[{2},{3},{4},{5}],\"visible\":{6},\"enabled\":{7}}}",
+                    GetDlgCtrlID(k), Text(k), kr.L, kr.T, kr.R, kr.B, IsWindowVisible(k) ? "true" : "false", IsWindowEnabled(k) ? "true" : "false"));
                 return true;
             }, IntPtr.Zero);
             found.Add(string.Format("{{\"hwnd\":{0},\"pid\":{1},\"text\":\"{2}\",\"rect\":[{3},{4},{5},{6}],\"visible\":{7},\"topmost\":{8},\"foreground\":{9},\"children\":[{10}]}}",
@@ -181,6 +193,22 @@ static class TestWin {
         SetCursorPos(x, y);
         mouse_event(2, 0, 0, 0, IntPtr.Zero);
         mouse_event(4, 0, 0, 0, IntPtr.Zero);
+        return 0;
+    }
+
+    static int ReadConsole(string file) {
+        // GENERIC_READ | GENERIC_WRITE, shared, OPEN_EXISTING.
+        IntPtr h = CreateFile("CONOUT$", 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        CSBI info;
+        if (!GetConsoleScreenBufferInfo(h, out info)) return 1;
+        var lines = new List<string>();
+        for (short y = 0; y <= info.cy; y++) {
+            var row = new StringBuilder(info.w);
+            uint read;
+            ReadConsoleOutputCharacter(h, row, (uint)info.w, (uint)(y << 16), out read);
+            lines.Add(row.ToString(0, (int)read).TrimEnd());
+        }
+        File.WriteAllLines(file, lines.ToArray());
         return 0;
     }
 
