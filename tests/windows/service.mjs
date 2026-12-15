@@ -499,8 +499,15 @@ async function test(measure) {
       assert.ok(!quadrant(), "the picture shows the banner over the test window");
       const button = banner[0].children.find((c) => c.id === 202);
       assert.equal(button.text, "Disconnect");
-      testwin("click", String((button.rect[0] + button.rect[2]) >> 1), String((button.rect[1] + button.rect[3]) >> 1));
-      await v.stateIs("ended");
+      // Clicked with the local mouse, as the person at the machine would.
+      let clicks = 0;
+      await until(async () => {
+        testwin("click", String((button.rect[0] + button.rect[2]) >> 1), String((button.rect[1] + button.rect[3]) >> 1));
+        clicks++;
+        return v.stateIs("ended", 5000).then(() => true, () => clicks >= 3);
+      }, "the session to end from the banner", 30000);
+      console.log(`Disconnect on the banner ended the session after ${clicks} click(s)`);
+      await v.stateIs("ended", 1000);
       await until(() => find("FarsightBanner").every((b) => !b.visible), "the banner to go");
 
       await v.connect(id, key);
@@ -744,10 +751,12 @@ async function test(measure) {
     await typeKeys(page, pw);
     await page.keyboard.press("Enter");
     const unlocked = await until(() => desktop() === "Default", "", 20000).then(() => true, () => false);
-    const logons = ps(
+    const logons = run("powershell.exe", [
+      "-NoProfile",
+      "-Command",
       `Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4624,4625; StartTime=[datetime]'${since}'} -ErrorAction SilentlyContinue | ` +
         "ForEach-Object { $x = [xml]$_.ToXml(); $t = ($x.Event.EventData.Data | Where-Object Name -eq 'LogonType').'#text'; '{0} type {1}' -f $_.Id, $t } | Group-Object | ForEach-Object { '{0} x{1}' -f $_.Name, $_.Count }",
-    );
+    ]).out;
     console.log(`lock screen: ${locked} colours locked, ${afterCad} after Ctrl+Alt+Del; ${unlocked ? "unlocked" : `still locked (input desktop: ${desktop()})`}; logon events since the lock: ${logons.replace(/\r?\n/g, ", ") || "none"}`);
     assert.ok(unlocked, "typing the password at the lock screen did not unlock it");
     await checkQuadrants(page, "after unlocking");

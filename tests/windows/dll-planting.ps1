@@ -62,6 +62,7 @@ function Run($file, $arguments, [switch]$modules) {
     # Assist mode does not finish: still running after 3 s is its success.
     if (-not $arguments -and -not $p.WaitForExit(3000)) {
         $p.Kill()
+        [void]$p.WaitForExit(10000)
         return [pscustomobject]@{ Code = 'running'; Out = ''; Loaded = $loaded }
     }
     if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "$file $arguments did not finish" }
