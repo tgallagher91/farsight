@@ -14,6 +14,11 @@
 //   testwin imagename PID    Prints the image path Windows reports for that process.
 //   testwin release          Lets go of left Shift and the left mouse button locally.
 //   testwin syscolor N       Prints GetSysColor(N) as R,G,B.
+//   testwin launch ARGS...   As SYSTEM in session 0, as from a scheduled task: runs this
+//                            program with ARGS as SYSTEM in the console session.
+//   testwin foreground LOG   As SYSTEM in the console session: logs the input desktop and
+//                            its foreground window, on every change, as JSON lines. Only
+//                            SYSTEM can see the secure desktop.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -56,6 +61,21 @@ static class TestWin {
     [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool QueryFullProcessImageName(IntPtr h, uint flags, StringBuilder s, ref uint n);
     [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr p, uint access, out IntPtr t);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool DuplicateTokenEx(IntPtr t, uint access, IntPtr sa, int level, int type, out IntPtr dup);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetTokenInformation(IntPtr t, int cls, ref uint v, int len);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessAsUser(IntPtr t, string app, string cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string dir, ref STARTUP si, out PROCINFO pi);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct STARTUP {
+        public int cb; public string reserved, desktop, title; public int x, y, w, h, cx, cy, fill, flags; public short show, r2; public IntPtr r3, stdin, stdout, stderr;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct PROCINFO { public IntPtr process, thread; public int pid, tid; }
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool LookupPrivilegeValue(string sys, string name, out long luid);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool AdjustTokenPrivileges(IntPtr t, bool all, ref PRIV p, int len, IntPtr prev, IntPtr ret);
+    [StructLayout(LayoutKind.Sequential, Pack = 4)] struct PRIV { public int count; public long luid; public int attr; }
+    [DllImport("kernel32.dll")] static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("user32.dll", SetLastError = true)] static extern bool SetThreadDesktop(IntPtr d);
+    [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr d);
     [DllImport("kernel32.dll")] static extern bool GetConsoleScreenBufferInfo(IntPtr h, out CSBI info);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool ReadConsoleOutputCharacter(IntPtr h, StringBuilder s, uint len, uint coord, out uint read);
     [StructLayout(LayoutKind.Sequential)] struct CSBI { public short w, h, cx, cy, attr, l, t, r, b, mx, my; }
@@ -109,12 +129,21 @@ static class TestWin {
                 keybd_event(0xA0, 0x2A, 2, IntPtr.Zero);
                 mouse_event(4, 0, 0, 0, IntPtr.Zero);
                 return 0;
+            case "launch": return Launch(a);
+            case "foreground": {
+                // Off this STA thread: its COM window would keep SetThreadDesktop from working.
+                var t = new System.Threading.Thread(() => Foreground(a[1]));
+                t.SetApartmentState(System.Threading.ApartmentState.MTA);
+                t.Start();
+                t.Join();
+                return 0;
+            }
             case "syscolor": {
                 uint c = GetSysColor(int.Parse(a[1]));
                 Console.WriteLine("{0},{1},{2}", c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff);
                 return 0;
             }
-            default: Console.Error.WriteLine("usage: testwin window LOG [moving] | find CLASS | click X Y | desktop | send HWND MSG WP [LP] | post HWND MSG WP LP | readconsole FILE | clipowner | hit X Y | imagename PID | release | syscolor N"); return 2;
+            default: Console.Error.WriteLine("usage: testwin window LOG [moving] | find CLASS | click X Y | desktop | send HWND MSG WP [LP] | post HWND MSG WP LP | readconsole FILE | clipowner | hit X Y | imagename PID | release | syscolor N | launch ARGS | foreground LOG"); return 2;
         }
     }
 
@@ -284,5 +313,60 @@ static class TestWin {
         int need;
         GetUserObjectInformation(d, 2, s, 512, out need);
         return s.ToString();
+    }
+
+    // Needs SYSTEM's SeTcbPrivilege to move the token to another session.
+    static int Launch(string[] a) {
+        IntPtr own, dup;
+        // TOKEN_ALL_ACCESS, SecurityImpersonation, TokenPrimary, TokenSessionId.
+        uint session = WTSGetActiveConsoleSessionId();
+        var si = new STARTUP { cb = Marshal.SizeOf(typeof(STARTUP)), desktop = "winsta0\\default" };
+        PROCINFO pi;
+        var args = new StringBuilder("\"" + Process.GetCurrentProcess().MainModule.FileName + "\"");
+        for (int i = 1; i < a.Length; i++) args.Append(" \"" + a[i] + "\"");
+        // CREATE_NO_WINDOW below.
+        if (!OpenProcessToken(GetCurrentProcess(), 0xF01FF, out own)) { Console.Error.WriteLine("error " + Marshal.GetLastWin32Error()); return 1; }
+        foreach (var p in new[] { "SeTcbPrivilege", "SeAssignPrimaryTokenPrivilege", "SeIncreaseQuotaPrivilege" }) {
+            // SE_PRIVILEGE_ENABLED
+            var tp = new PRIV { count = 1, attr = 2 };
+            LookupPrivilegeValue(null, p, out tp.luid);
+            AdjustTokenPrivileges(own, false, ref tp, Marshal.SizeOf(typeof(PRIV)), IntPtr.Zero, IntPtr.Zero);
+        }
+        if (!DuplicateTokenEx(own, 0xF01FF, IntPtr.Zero, 2, 1, out dup)
+            || !SetTokenInformation(dup, 12, ref session, 4)
+            || !CreateProcessAsUser(dup, null, args.ToString(), IntPtr.Zero, IntPtr.Zero, false, 0x08000000, IntPtr.Zero, null, ref si, out pi)) {
+            Console.Error.WriteLine("error " + Marshal.GetLastWin32Error());
+            return 1;
+        }
+        return 0;
+    }
+
+    static void Foreground(string path) {
+        var w = new StreamWriter(path, true, new UTF8Encoding(false));
+        string last = "";
+        IntPtr cur = IntPtr.Zero;
+        for (;; System.Threading.Thread.Sleep(20)) {
+            // GENERIC_ALL
+            IntPtr d = OpenInputDesktop(0, false, 0x10000000);
+            if (d == IntPtr.Zero) continue;
+            if (!SetThreadDesktop(d)) { CloseDesktop(d); continue; }
+            if (cur != IntPtr.Zero) CloseDesktop(cur);
+            cur = d;
+            var name = new StringBuilder(256);
+            int need;
+            GetUserObjectInformation(d, 2, name, 512, out need);
+            IntPtr h = GetForegroundWindow();
+            var cls = new StringBuilder(256);
+            GetClassName(h, cls, cls.Capacity);
+            uint pid = 0;
+            GetWindowThreadProcessId(h, out pid);
+            string proc = "";
+            try { proc = h == IntPtr.Zero ? "" : Process.GetProcessById((int)pid).ProcessName; } catch { }
+            string line = string.Format("{{\"desktop\":\"{0}\",\"class\":\"{1}\",\"process\":\"{2}\"}}", name, cls.ToString().Replace("\\", "\\\\").Replace("\"", "\\\""), proc);
+            if (line == last) continue;
+            w.WriteLine(line);
+            w.Flush();
+            last = line;
+        }
     }
 }

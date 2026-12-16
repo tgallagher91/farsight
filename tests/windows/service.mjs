@@ -244,6 +244,19 @@ const POLICY = "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Sy
 const UNINSTALL_KEY = "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Farsight";
 const EVENT_KEY = "HKLM\\SYSTEM\\CurrentControlSet\\Services\\EventLog\\Application\\Farsight";
 const desktop = () => testwin("desktop");
+// The input desktop and its foreground window, as seen by testwin foreground running as
+// SYSTEM, the only account that can see the secure desktop.
+const FOREGROUND = "C:\\Users\\Public\\farsight-test\\foreground.jsonl";
+const foreground = () => {
+  try {
+    return JSON.parse(readFileSync(FOREGROUND, "utf8").trim().split("\n").at(-1));
+  } catch {
+    return {}; // Not written yet, or a line half written.
+  }
+};
+// Input before consent's dialog is in the foreground is lost: the dimmed background takes it.
+const promptReady = () =>
+  until(() => foreground().process === "consent" && foreground().class === "Credential Dialog Xaml Host", "the UAC prompt to take input", 20000);
 // How many distinct colours a 32 x 24 grid of the picture has: one means a blank frame.
 // Only this count is printed, never pixels of the real screen.
 const colours = async (page) =>
@@ -266,6 +279,13 @@ async function test(measure) {
   const csc = join(process.env.WINDIR, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
   execFileSync(csc, ["/nologo", "/target:exe", `/out:${TESTWIN}`, "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", join(HERE, "testwin.cs")], { stdio: "inherit" });
   console.log(`input desktop: ${desktop()}`);
+  mkdirSync("C:\\Users\\Public\\farsight-test", { recursive: true });
+  ps(`icacls 'C:\\Users\\Public\\farsight-test' /grant '*S-1-1-0:(OI)(CI)M' | Out-Null`);
+  ps(
+    `Register-ScheduledTask -TaskName farsight-foreground -User SYSTEM -Force -Action (New-ScheduledTaskAction -Execute '${TESTWIN}' -Argument 'launch foreground ${FOREGROUND}') | Out-Null; ` +
+      "Start-ScheduledTask -TaskName farsight-foreground",
+  );
+  await until(() => foreground().desktop === "Default", "testwin foreground as SYSTEM");
 
   const port = await freePort();
   const origin = `http://127.0.0.1:${port}`;
@@ -309,9 +329,17 @@ async function test(measure) {
     const done = join(dir, `elevated-${randomBytes(4).toString("hex")}.txt`);
     const script = join(dir, "elevate.ps1");
     writeFileSync(script, `Start-Process cmd.exe -Verb RunAs -ArgumentList '/c', 'whoami /groups > ${done}'\r\n`);
-    ps(
-      `$c = [pscredential]::new('${admin}', (ConvertTo-SecureString '${adminPass}' -AsPlainText -Force)); ` +
-        `Start-Process powershell.exe -Credential $c -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${script}'`,
+    // Not waited for: the script runs until the prompt is answered, and a prompt left
+    // alone cancels itself after about two minutes.
+    spawn(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-Command",
+        `$c = [pscredential]::new('${admin}', (ConvertTo-SecureString '${adminPass}' -AsPlainText -Force)); ` +
+          `Start-Process powershell.exe -Credential $c -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${script}'`,
+      ],
+      { stdio: "ignore", windowsHide: true, env },
     );
     return done;
   };
@@ -757,6 +785,7 @@ async function test(measure) {
         const ended = Date.now();
         await sleep(1500);
         assert.ok(!shift(true), "Shift let go while the prompt was up");
+        await promptReady();
         await page2.keyboard.press("Escape");
         await until(() => desktop() === "Default", "the desktop after the prompt", 10000);
         const back = Date.now() - ended;
@@ -863,10 +892,11 @@ async function test(measure) {
     });
     await until(async () => !(await quadrantsShown(page)) && (await colours(page)) > 2, "a picture of the UAC prompt", 10000);
     console.log(`UAC prompt: ${await colours(page)} colours`);
-    await sleep(1500);
+    await promptReady();
     await page.keyboard.press("Alt+KeyY");
-    await until(() => existsSync(done), "the elevated command, after answering Yes through the viewer", 20000);
-    console.log(`the prompt's command ran: ${/High Mandatory Level/.test(readFileSync(done, "latin1")) ? "elevated" : "not elevated"}`);
+    // cmd creates the file before whoami writes to it.
+    const groups = await until(() => existsSync(done) && /Mandatory Label\\\w+ Mandatory Level/.test(readFileSync(done, "latin1")) && readFileSync(done, "latin1"), "the elevated command's output, after answering Yes through the viewer", 20000);
+    assert.match(groups, /High Mandatory Level/, "the prompt's command ran without elevation");
     await until(() => desktop() === "Default", "the desktop after the prompt", 10000);
   });
 
@@ -921,17 +951,19 @@ async function test(measure) {
     ]).out;
     console.log(`lock screen: ${locked} colours locked, ${afterCad} after Ctrl+Alt+Del; ${unlocked ? "unlocked" : `still locked (input desktop: ${desktop()})`}; logon events since the lock: ${logons.replace(/\r?\n/g, ", ") || "none"}`);
     // Windows Server 2022 (build 20348) only: after Ctrl+Alt+Del at the lock screen the
-    // captured picture is one colour, the logon background, no frame follows, no capture
-    // error is logged and the typed password makes no logon event. The same agent unlocks
-    // Windows Server 2025. Whether the agent or that image's logon screen is at fault is
-    // not known, so this one check is reported as a known failure there.
+    // screen is one colour and the typed password makes no logon event. Not the agent: a
+    // separate SYSTEM program on the secure desktop saw one colour with GDI too, with
+    // LogonUI's window in the foreground, and its own SendInput of the password did not
+    // unlock either, also with the Farsight service stopped. The same agent unlocks
+    // Windows Server 2025. So this one check is reported as a known failure there.
     if (release().endsWith(".20348")) {
       console.log(
         unlocked
           ? "UNEXPECTED PASS on windows-2022: typing the password at the lock screen unlocked it. Remove the known failure."
           : "KNOWN FAILURE on windows-2022: typing the password at the lock screen did not unlock it. Known: after Ctrl+Alt+Del the picture is one colour (0,89,154, " +
             "the logon background), no frame arrives in 3 s, the viewer shows no notice, the agent logs no capture error and the typed password makes no logon event; " +
-            "the same agent unlocks Windows Server 2025. Cause unknown.",
+            "the same agent unlocks Windows Server 2025. Not the agent: a separate SYSTEM program on that desktop also sees one colour (GDI) with LogonUI in the foreground, " +
+            "and its own typed password does not unlock either, also with the Farsight service stopped. Why that image's logon screen does this is not known.",
       );
       if (!unlocked) return;
     }

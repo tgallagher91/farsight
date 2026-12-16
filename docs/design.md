@@ -200,6 +200,7 @@ These come from Microsoft's documentation and from reading how existing tools be
 - A sleeping machine cannot be reached.
 - If the service process dies or is killed, the job ends the host at once, and keys and buttons it held stay down.
 - An existing `%ProgramFiles%\Farsight` gets the protected DACL, but files that others put there before keep their owner, and an update keeps the settings of the configuration file it finds. A folder that ordinary users could write to was already a misconfiguration of Program Files.
+- On the `windows-2022` GitHub runner image (Windows Server 2022, build 20348), the lock screen cannot be unlocked through Farsight. After Ctrl+Alt+Del the logon screen is one colour and takes no password. A separate SYSTEM program on that desktop sees the same: one colour in a GDI capture, LogonUI's window in the foreground, and its own typed password unlocks nothing, also with the Farsight service stopped. So the agent is not the cause; why that image does this is not known. Windows Server 2025 unlocks. The test reports it as a known failure.
 - Install trusts the storage it runs from. Pinning its file stops other users of this computer, but not whoever controls the file server, removable disk or virtual disk it was started from.
 
 ## Hosting the server
