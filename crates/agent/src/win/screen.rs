@@ -161,6 +161,11 @@ impl Screen {
         if lasting && self.noticed != Some(notice) {
             up.notice = Some(notice);
             self.noticed = Some(notice);
+            super::log_event(&format!(
+                "Farsight capture: {notice:?} on desktop {:?}, last error {:#x}",
+                self.desk.name(),
+                self.stats.last_error
+            ));
         }
         std::thread::sleep(self.retry_at.min(deadline).saturating_duration_since(now));
     }
@@ -302,6 +307,7 @@ impl Screen {
             return Err(Notice::NoMonitor);
         };
         self.active = o.monitor.id;
+        // SAFETY: `o` comes from the factory enumerated just now.
         let cap = unsafe { duplicate(o) }.map_err(|e| failed(&mut self.stats, e))?;
         self.cap = Some(cap);
         self.need_full = true;

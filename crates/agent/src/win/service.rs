@@ -2,10 +2,14 @@
 //! sends Ctrl+Alt+Del when the host asks for it.
 //!
 //! Ctrl+Alt+Del: the host sets the auto-reset event `Global\FarsightCad`, which only SYSTEM
-//! may open, and the service calls `SendSAS(FALSE)`. Microsoft's SendSAS page says only
-//! that a service impersonating another token sends the SAS to that token's session; it
-//! does not say where a call without impersonation goes. So the service impersonates its
-//! own token set to the console session around the call.
+//! may open, and the service calls `SendSAS(FALSE)`. Called that way from session 0 it
+//! reaches the console session, as tests/windows shows on Windows Server 2022 and 2025.
+//! Impersonating its own token set to the console session instead did nothing there.
+//!
+//! Stopping: the service hands the host an unnamed event as its stdin. Setting it makes
+//! the host end its session, which lets go of held keys and buttons, and exit. The
+//! service waits up to `HOST_EXIT` for that before closing the job, which ends the host
+//! in any case.
 
 use super::spawn::{launch, user_token};
 use super::{NAME, Owned, Sddl, log_event, reg_dword, system_fn};
@@ -30,6 +34,8 @@ const POLL: Duration = Duration::from_secs(3);
 /// A host that ran this long before exiting resets the back-off.
 const STABLE: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// How long a host may take to end its session when asked to stop.
+const HOST_EXIT: Duration = Duration::from_secs(2);
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -73,7 +79,10 @@ fn serve() -> Result<(), String> {
     let (stop_raw, wake_raw) = (stop.0.0 as usize, wake.0.0 as usize);
     let status = service_control_handler::register(NAME, move |control| {
         let signal = |raw: usize| {
-            // SAFETY: the events live until `serve` returns, after the service stops.
+            // SAFETY: the events live until `serve` returns. A control that the service
+            // manager dispatches as `serve` returns could reach a closed handle, or one
+            // reused since; SetEvent then fails or sets an unrelated event in this process,
+            // which is about to exit.
             let _ = unsafe { SetEvent(HANDLE(raw as _)) };
             ServiceControlHandlerResult::NoError
         };
@@ -122,7 +131,20 @@ struct Host {
     process: Owned,
     /// Closing it ends the host and the `ui` it started.
     _job: Owned,
+    /// The host's stdin: set it to ask the host to stop.
+    stop: Owned,
     started: Instant,
+}
+
+impl Drop for Host {
+    /// Asks the host to stop and gives it `HOST_EXIT` to do so; the job then ends it.
+    fn drop(&mut self) {
+        // SAFETY: both handles are valid while `self` lives.
+        unsafe {
+            let _ = SetEvent(self.stop.0);
+            WaitForSingleObject(self.process.0, HOST_EXIT.as_millis() as u32);
+        }
+    }
 }
 
 /// Runs until `stop` is set. Keeps one host in the console session, restarted when the
@@ -132,11 +154,25 @@ fn supervise(stop: &Owned, wake: &Owned, cad: &Owned) {
     let mut backoff = Duration::ZERO;
     let mut not_before = Instant::now();
     let mut last_sas: Option<Instant> = None;
+    // Whether the last check could not tell if someone is logged on; logged once.
+    let mut unknown = false;
     loop {
         // SAFETY: plain call.
         let console = unsafe { WTSGetActiveConsoleSessionId() };
         // 0xFFFFFFFF: the console is attaching or detaching. Keep things as they are.
-        let want = (console != u32::MAX).then(|| (console, user_token(console).is_some()));
+        let user = (console != u32::MAX).then(|| user_token(console));
+        if let Some(Err(e)) = &user
+            && !unknown
+        {
+            log_event(&format!(
+                "Farsight cannot tell whether someone is logged on, so it starts no host and ends one that started with nobody logged on: {e}"
+            ));
+        }
+        unknown = matches!(user, Some(Err(_)));
+        let want = match user {
+            Some(Ok(t)) => Some((console, t.is_some())),
+            _ => None,
+        };
         if let Some(h) = &host {
             // SAFETY: the process handle is valid while `h` lives.
             let exited = unsafe { WaitForSingleObject(h.process.0, 0) } == WAIT_OBJECT_0;
@@ -155,7 +191,7 @@ fn supervise(stop: &Owned, wake: &Owned, cad: &Owned) {
                     backoff.as_secs()
                 ));
             }
-            if exited || want.is_some_and(|w| w != h.key) {
+            if exited || !host_fits(h.key, want, unknown) {
                 host = None;
             }
         }
@@ -163,12 +199,17 @@ fn supervise(stop: &Owned, wake: &Owned, cad: &Owned) {
             && let Some(key) = want
             && Instant::now() >= not_before
         {
-            match session_token(key.0).and_then(|t| launch(t.0, "host", None)) {
-                Ok((process, job)) => {
+            let started = stop_event().and_then(|stop| {
+                let (process, job) = launch(session_token(key.0)?.0, "host", Some(stop.0), None)?;
+                Ok((process, job, stop))
+            });
+            match started {
+                Ok((process, job, stop)) => {
                     host = Some(Host {
                         key,
                         process,
                         _job: job,
+                        stop,
                         started: Instant::now(),
                     })
                 }
@@ -197,6 +238,52 @@ fn supervise(stop: &Owned, wake: &Owned, cad: &Owned) {
             // WAIT_FAILED should not happen; do not spin if it does.
             u32::MAX => std::thread::sleep(POLL),
             _ => {}
+        }
+    }
+}
+
+/// Whether a host started for `key` (console session, someone logged on) may go on, given
+/// the session and user wanted now: `None` while the console changes or, with `unknown`,
+/// when it cannot be told whether someone is logged on. A host started with nobody logged
+/// on shows no banner, and someone may have logged on since, so it must end.
+fn host_fits(key: (u32, bool), want: Option<(u32, bool)>, unknown: bool) -> bool {
+    if unknown {
+        return key.1;
+    }
+    want.is_none_or(|w| w == key)
+}
+
+/// An unnamed, inheritable, manual-reset event for the host's stdin.
+fn stop_event() -> Result<Owned, String> {
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: true.into(),
+    };
+    // SAFETY: valid attributes; the handle is closed by `Owned`.
+    unsafe { CreateEventW(Some(&sa), true, false, None) }
+        .map(Owned)
+        .map_err(|e| format!("stop event: {e}"))
+}
+
+/// Called in the host: resolves when the service asks it to stop, by setting the event it
+/// passed as stdin. Never resolves if there is none, as when the host runs some other way.
+pub fn stop_requested() -> impl std::future::Future<Output = ()> {
+    use std::os::windows::io::AsRawHandle;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let stdin = std::io::stdin().as_raw_handle() as usize;
+    std::thread::spawn(move || {
+        // SAFETY: waiting on a handle this process never closes.
+        match unsafe { WaitForSingleObject(HANDLE(stdin as _), INFINITE) } {
+            WAIT_OBJECT_0 => drop(tx.send(())),
+            _ => log_event(
+                "Farsight host: no stop event from the service, so it cannot stop cleanly.",
+            ),
+        }
+    });
+    async move {
+        if rx.await.is_err() {
+            std::future::pending::<()>().await;
         }
     }
 }
@@ -273,16 +360,23 @@ fn send_sas(console: u32) {
     let Some(send_sas) = (unsafe { system_fn::<SendSas>("sas.dll", c"SendSAS") }) else {
         return log_event("Farsight could not load sas.dll for Ctrl+Alt+Del.");
     };
-    let token = session_token(console);
-    // SAFETY: the signature matches the documented one; impersonation is reverted below.
-    unsafe {
-        let impersonating = token
-            .as_ref()
-            .is_ok_and(|t| ImpersonateLoggedOnUser(t.0).is_ok());
-        send_sas(false.into());
-        if impersonating {
-            let _ = RevertToSelf();
-        }
-    }
+    // SAFETY: the signature matches the documented one.
+    unsafe { send_sas(false.into()) };
     log_event(&format!("Farsight sent Ctrl+Alt+Del to session {console}."));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_fits;
+
+    #[test]
+    fn a_host_without_banner_ends_while_the_user_is_unknown() {
+        assert!(!host_fits((1, false), None, true));
+        assert!(host_fits((1, true), None, true));
+        // The console is changing.
+        assert!(host_fits((1, false), None, false));
+        assert!(host_fits((1, true), Some((1, true)), false));
+        assert!(!host_fits((1, false), Some((1, true)), false));
+        assert!(!host_fits((1, true), Some((2, true)), false));
+    }
 }

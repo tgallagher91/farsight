@@ -79,7 +79,7 @@ The message layer does not depend on the transport, so WebRTC data channels can 
 - While a session is active and a user is logged on, the `ui` process shows a banner that stays on top, names the operator, and has a Disconnect button.
 - If the `ui` process cannot start or stops while a user is logged on, the host ends the session.
 - In assist mode, nothing is captured until the person chooses "Allow control" or "View only".
-- Each session start and end is written to the Windows event log.
+- Each session start and end is written to the Windows event log. Viewers that never become a session, such as refused handshakes and relays that fail to open, are logged at most 10 times a minute, because a server can send them without end.
 - The server cannot see inside the encrypted session, so its audit log records only what it sees: `viewer_connected` when the viewer and the agent's relay socket are joined, and `viewer_disconnected` with the close code, which side closed (`viewer`, `machine` or `server`) and the seconds it lasted. A wrong key shows as a short connection that the machine closed with 4003. The agent does not report sessions to the server, because the log would then hold claims from the machine and the control connection would need a message from the agent. The server writes `viewer_disconnected` before it closes either socket.
 
 ## Protocol
@@ -107,6 +107,8 @@ Messages on `/ws/agent` are at most 64 KiB (`MAX_CONTROL`); the largest legitima
 The viewer opens `/ws/view?machine={id}` or `/ws/view?assist={number}`. This needs a login cookie and a matching `Origin` header. The server creates a random 128-bit session token, valid once for 15 seconds, and sends `connect`. When both sockets are open, it copies binary messages both ways, waiting on the slower side, and closes both when either closes. The largest message is 4 MiB.
 
 Close codes: 4000 ended, 4001 machine offline, 4002 no answer, 4003 not allowed, 4004 replaced by another viewer.
+
+After it closes, the agent reads until the viewer's side has closed too, for up to 5 seconds, so that its `bye` is not lost to a reset connection. A viewer that replaces a session can wait that long before its own starts.
 
 ### Handshake
 
@@ -159,9 +161,11 @@ These come from Microsoft's documentation and from reading how existing tools be
 
 - The service duplicates its own token, sets `TokenSessionId`, and starts the host with `CreateProcessAsUserW` on `winsta0\default` in a kill-on-close job. It does not open `winlogon.exe`.
 - It restarts the host when the console session changes. It listens for session-change events and also checks every 3 seconds. Session `0xFFFFFFFF` means there is none yet.
-- The host starts the `ui` process with the user's token from `WTSQueryUserToken`, and talks to it over inherited anonymous pipes. There is no named pipe to squat on or to secure. The host treats what `ui` sends as untrusted.
-- Handles cannot be inherited across sessions. Ctrl+Alt+Del therefore uses a named event that only SYSTEM may open, and the service calls `SendSAS`. The event carries no data.
+- To stop a host, on service stop, shutdown, uninstall, update or a session change, the service sets an unnamed event that it passed to the host as its only inherited handle, in place of stdin. The host ends its session, which lets go of the keys and buttons it held, and exits. It sends the viewer no `bye`, so the viewer reconnects as after a lost connection. After 2 seconds the service closes the job, which ends a host that has not. When the person closes the assist window, the session ends with `bye`.
+- The host starts the `ui` process with the user's token from `WTSQueryUserToken`, and talks to it over inherited anonymous pipes. Only `ERROR_NO_TOKEN` means that nobody is logged on, and only then does a session run without the `ui` process; any other failure ends the session. While the service cannot tell whether someone is logged on, it starts no host and ends one that started with nobody logged on, because that host shows no banner. There is no named pipe to squat on or to secure. The host treats what `ui` sends as untrusted.
+- Handles pass only from parent to child, so the host cannot hand the service anything. Ctrl+Alt+Del therefore uses a named event that only SYSTEM may open, and the service calls `SendSAS`. The event carries no data.
 - SYSTEM processes never open a path supplied by a viewer or a user.
+- `farsight.exe` loads DLLs from System32 only, because the assist exe runs from a downloads folder. Its load configuration sets `DependentLoadFlags` for its own imports, imports whose own imports are not KnownDLLs are delay loaded, and `main` calls `SetDefaultDllDirectories` before they load.
 
 **Capture**
 
@@ -175,7 +179,7 @@ These come from Microsoft's documentation and from reading how existing tools be
 - `SendInput` on a thread with no windows. The thread re-attaches to the input desktop when it changes, and opens it with `GENERIC_WRITE`. Without that right, input on the secure desktop does nothing and still reports success.
 - Keys go by `KeyboardEvent.code` to scan code, with special cases for Pause, NumLock and PrintScreen. Composed text uses `KEYEVENTF_UNICODE`.
 - The mouse uses absolute coordinates over the whole virtual desktop. The process is per-monitor DPI aware (v2).
-- The agent tracks what it has pressed and releases it on blur, disconnect or timeout.
+- The agent tracks what it has pressed and releases it on blur, disconnect, timeout and when it stops. In assist mode, while the secure desktop shuts it out, it keeps trying for 5 seconds.
 
 **User process**
 
@@ -185,7 +189,7 @@ These come from Microsoft's documentation and from reading how existing tools be
 
 **Install**
 
-- `farsight.exe install` copies itself to `%ProgramFiles%\Farsight`, creates the service with a quoted path, and adds an uninstall entry. The configuration file sits beside it, where ordinary users cannot create files, and only SYSTEM and Administrators can read it.
+- `farsight.exe install` copies itself to `%ProgramFiles%\Farsight`, creates the service with a quoted path, and adds an uninstall entry. A running exe can be renamed and another file put under its name, and install may run from a folder another user can write to, such as their Downloads. So it opens its file first, sharing it for reading only, so that nobody can write, rename or delete it while install runs, and checks with `NtAreMappedFilesTheSame` that this file is the running image, not just a file of the same name. It copies from that handle into a new file. The folder gets the owner Administrators and a protected DACL: SYSTEM and Administrators full control, Users read and run. A folder that is a reparse point is refused. The configuration file sits beside it, where ordinary users cannot create files, and only SYSTEM and Administrators can read it.
 - Ctrl+Alt+Del needs the machine policy `SoftwareSASGeneration`. The installer sets it to 1 only if it is not configured, tells the administrator, and removes it on uninstall. `--no-cad` skips it.
 
 **Known limits**
@@ -194,6 +198,10 @@ These come from Microsoft's documentation and from reading how existing tools be
 - With Windows 11 Administrator protection on, elevation can need Windows Hello at the machine.
 - A machine with no monitor needs a dummy plug or a virtual display driver.
 - A sleeping machine cannot be reached.
+- If the service process dies or is killed, the job ends the host at once, and keys and buttons it held stay down.
+- An existing `%ProgramFiles%\Farsight` gets the protected DACL, but files that others put there before keep their owner, and an update keeps the settings of the configuration file it finds. A folder that ordinary users could write to was already a misconfiguration of Program Files.
+- On the `windows-2022` GitHub runner image (Windows Server 2022, build 20348), the lock screen cannot be unlocked through Farsight. After Ctrl+Alt+Del the logon screen is one colour and takes no password. A separate SYSTEM program on that desktop sees the same: one colour in a GDI capture, LogonUI's window in the foreground, and its own typed password unlocks nothing, also with the Farsight service stopped. So the agent is not the cause; why that image does this is not known. Windows Server 2025 unlocks. The test reports it as a known failure.
+- Install trusts the storage it runs from. Pinning its file stops other users of this computer, but not whoever controls the file server, removable disk or virtual disk it was started from.
 
 ## Hosting the server
 
@@ -209,7 +217,7 @@ The server is one Linux binary in a small container image, run with Docker Compo
 
 - `proto`, `server` and the session logic: unit tests on Linux.
 - End to end on Linux: server, agent with a test pattern, and headless Chromium. It decodes real frames and checks the input the agent receives.
-- End to end on Windows: GitHub Actions runners, with the real capture, input, service and secure-desktop paths.
+- End to end on Windows: GitHub Actions runners, with the real capture, input, service and secure-desktop paths, in `tests/windows`.
 
 ## Build order
 

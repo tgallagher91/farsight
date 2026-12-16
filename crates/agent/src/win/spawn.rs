@@ -23,24 +23,29 @@ use windows::Win32::System::Threading::*;
 use windows::core::{BOOL, HSTRING, PWSTR, w};
 
 /// Starts `farsight.exe ui` as the user logged on to this session, linked over inherited
-/// anonymous pipes. `None` if nobody is logged on. If someone is logged on but the UI
-/// cannot start, the link it returns is already closed, so the session ends.
+/// anonymous pipes. `None` only if nobody is logged on. If someone may be logged on but the
+/// UI cannot start, the link it returns is already closed, so the session ends.
 pub fn start_ui() -> Option<UiLink> {
-    // SAFETY: plain calls with valid out pointers.
-    let session = unsafe {
-        let mut s = 0;
-        ProcessIdToSessionId(GetCurrentProcessId(), &mut s).ok()?;
-        s
-    };
-    let user = user_token(session)?;
-    Some(launch_ui(&user).unwrap_or_else(|e| {
+    let mut session = 0;
+    // SAFETY: plain call with a valid out pointer.
+    let link = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }
+        .map_err(|e| format!("ProcessIdToSessionId: {e}"))
+        .and_then(|()| user_token(session))
+        .and_then(|user| user.map(|u| launch_ui(&u)).transpose());
+    ui_or_closed(link.inspect_err(|e| {
         log_event(&format!(
             "Farsight could not start its window for the logged-on user: {e}"
-        ));
+        ))
+    }))
+}
+
+/// Only `Ok(None)`, nobody logged on, serves without the UI. An error gives a closed link.
+fn ui_or_closed(link: Result<Option<UiLink>, String>) -> Option<UiLink> {
+    link.unwrap_or_else(|_| {
         let (tx, _) = channel(1);
         let (_, rx) = channel(1);
-        UiLink { tx, rx }
-    }))
+        Some(UiLink { tx, rx })
+    })
 }
 
 fn launch_ui(user: &Owned) -> Result<UiLink, String> {
@@ -55,7 +60,7 @@ fn launch_ui(user: &Owned) -> Result<UiLink, String> {
             })
             .map_err(|e| e.to_string())?;
     }
-    let (process, job) = launch(token.0, "ui", Some((child_in.0, child_out.0)))?;
+    let (process, job) = launch(token.0, "ui", Some(child_in.0), Some(child_out.0))?;
     drop((child_in, child_out));
     let (mut to_ui, mut from_ui) = (into_file(parent_in), into_file(parent_out));
 
@@ -100,6 +105,7 @@ fn launch_ui(user: &Owned) -> Result<UiLink, String> {
 /// with two pipes; anything else, such as a console, makes it exit.
 pub fn ui_main() {
     use std::os::windows::io::AsRawHandle;
+    // SAFETY: plain call on a standard handle; one that is not open gives FILE_TYPE_UNKNOWN.
     let pipe = |h: *mut c_void| unsafe { GetFileType(HANDLE(h)) } == FILE_TYPE_PIPE;
     if !pipe(std::io::stdin().as_raw_handle()) || !pipe(std::io::stdout().as_raw_handle()) {
         return;
@@ -131,11 +137,12 @@ pub fn ui_main() {
 
 /// Starts this exe with `args` under `token` on `winsta0\default`, with an environment
 /// built for the token, in a job that kills it when the returned job handle closes.
-/// `stdio` is the only pair of handles it inherits, as stdin and stdout.
+/// `stdin` and `stdout`, which must be inheritable, are the only handles it inherits.
 pub(super) fn launch(
     token: HANDLE,
     args: &str,
-    stdio: Option<(HANDLE, HANDLE)>,
+    stdin: Option<HANDLE>,
+    stdout: Option<HANDLE>,
 ) -> Result<(Owned, Owned), String> {
     enable_privileges();
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -163,11 +170,10 @@ pub(super) fn launch(
         let mut si = STARTUPINFOEXW::default();
         si.StartupInfo.lpDesktop = PWSTR(desktop.as_mut_ptr());
         let mut flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
-        let handles;
+        let handles: Vec<HANDLE> = stdin.into_iter().chain(stdout).collect();
         // Pointer-aligned storage for the attribute list.
         let mut list_buf: Vec<usize> = Vec::new();
-        if let Some((stdin, stdout)) = stdio {
-            handles = [stdin, stdout];
+        if !handles.is_empty() {
             let mut size = 0;
             let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
             list_buf.resize(size.div_ceil(size_of::<usize>()), 0);
@@ -180,15 +186,15 @@ pub(super) fn launch(
                 0,
                 PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
                 Some(handles.as_ptr().cast()),
-                size_of_val(&handles),
+                size_of_val(handles.as_slice()),
                 None,
                 None,
             )
             .map_err(err("UpdateProcThreadAttribute"))?;
             si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
             si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-            si.StartupInfo.hStdInput = stdin;
-            si.StartupInfo.hStdOutput = stdout;
+            si.StartupInfo.hStdInput = stdin.unwrap_or_default();
+            si.StartupInfo.hStdOutput = stdout.unwrap_or_default();
             flags |= EXTENDED_STARTUPINFO_PRESENT;
         } else {
             si.StartupInfo.cb = size_of::<STARTUPINFOW>() as u32;
@@ -201,7 +207,7 @@ pub(super) fn launch(
             Some(PWSTR(cmd.as_mut_ptr())),
             None,
             None,
-            stdio.is_some(),
+            !handles.is_empty(),
             flags,
             Some(env.0),
             None,
@@ -253,19 +259,28 @@ impl Drop for Environment {
     }
 }
 
-/// The primary token of the user logged on to `session`, or `None` if there is none.
-/// Needs SYSTEM with SeTcbPrivilege.
-pub(super) fn user_token(session: u32) -> Option<Owned> {
+/// The primary token of the user logged on to `session`, `None` if nobody is, and an error
+/// if that is not known. Needs SYSTEM with SeTcbPrivilege.
+pub(super) fn user_token(session: u32) -> Result<Option<Owned>, String> {
     type Query = unsafe extern "system" fn(u32, *mut HANDLE) -> BOOL;
     static QUERY: OnceLock<Option<Query>> = OnceLock::new();
     // SAFETY: the signature matches the documented one.
-    let query =
-        (*QUERY.get_or_init(|| unsafe { system_fn("wtsapi32.dll", c"WTSQueryUserToken") }))?;
+    let query = (*QUERY.get_or_init(|| unsafe { system_fn("wtsapi32.dll", c"WTSQueryUserToken") }))
+        .ok_or("wtsapi32.dll could not be loaded")?;
     let mut token = HANDLE::default();
     // SAFETY: valid out pointer.
-    unsafe { query(session, &mut token) }
-        .as_bool()
-        .then_some(Owned(token))
+    let ok = unsafe { query(session, &mut token) }.as_bool();
+    // SAFETY: plain call, straight after the query.
+    logged_on(ok.then_some(Owned(token)), unsafe { GetLastError() })
+}
+
+/// Only ERROR_NO_TOKEN means that nobody is logged on.
+fn logged_on(token: Option<Owned>, error: WIN32_ERROR) -> Result<Option<Owned>, String> {
+    match token {
+        Some(t) => Ok(Some(t)),
+        None if error == ERROR_NO_TOKEN => Ok(None),
+        None => Err(format!("WTSQueryUserToken failed with error {}", error.0)),
+    }
 }
 
 /// The UI must not run elevated. With UAC on, an administrator's session token may be the
@@ -363,4 +378,32 @@ fn enable_privileges() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_starting_the_ui_ends_the_session() {
+        assert!(ui_or_closed(Ok(None)).is_none());
+        let mut link = ui_or_closed(Err("no".into())).expect("a link");
+        assert!(link.tx.is_closed());
+        assert!(matches!(
+            link.rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn only_no_token_means_nobody_is_logged_on() {
+        assert!(matches!(logged_on(None, ERROR_NO_TOKEN), Ok(None)));
+        for e in [
+            ERROR_ACCESS_DENIED,
+            ERROR_PRIVILEGE_NOT_HELD,
+            ERROR_NOT_ENOUGH_MEMORY,
+        ] {
+            assert!(logged_on(None, e).is_err());
+        }
+    }
 }

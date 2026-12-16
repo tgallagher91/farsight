@@ -140,6 +140,10 @@ struct Unattended {
     server: Server,
     machine: String,
     key: String,
+    /// Stops the agent, as the service does. Dropping it stops it too.
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Ends when the agent has stopped.
+    stopped: tokio::task::JoinHandle<()>,
 }
 
 async fn unattended(scope: Scope) -> Unattended {
@@ -157,7 +161,10 @@ async fn unattended(scope: Scope) -> Unattended {
         access_key: key.clone(),
         scope,
     };
-    tokio::spawn(run_unattended(config));
+    let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let stopped = tokio::spawn(run_unattended(config, async {
+        let _ = stop_rx.await;
+    }));
     let server = Server::control(l, |first, nonce| match first {
         AgentToServer::Hello {
             machine: m,
@@ -178,6 +185,8 @@ async fn unattended(scope: Scope) -> Unattended {
         server,
         machine,
         key,
+        stop: Some(stop),
+        stopped,
     }
 }
 
@@ -557,6 +566,64 @@ async fn a_dropped_viewer_releases_input() {
     );
 }
 
+#[tokio::test]
+async fn stopping_the_agent_releases_input_and_ends_the_session() {
+    let env = env("decline").await;
+    let mut agent = unattended(ALL).await;
+    let mut v = agent.viewer().await.unwrap();
+    assert!(matches!(v.json().await, AgentToViewer::Ready { .. }));
+    let shift = |down| V::Key {
+        code: "ShiftLeft".into(),
+        down,
+    };
+    let left = |down| V::Button { button: 0, down };
+    v.send(shift(true)).await;
+    v.send(left(true)).await;
+    env.input_until(|l| l.len() >= 2).await;
+    let _ = agent.stop.take().unwrap().send(());
+    tokio::time::timeout(WAIT, &mut agent.stopped)
+        .await
+        .expect("the agent stops")
+        .unwrap();
+    // Let go before run_unattended returned, and the viewer was told.
+    assert_eq!(
+        env.input(),
+        [shift(true), left(true), shift(false), left(false)]
+    );
+    // No bye, so the viewer reconnects as after a lost link.
+    let (seen, code) = v.until_closed().await;
+    assert!(!seen.contains(&AgentToViewer::Bye {}), "{seen:?}");
+    assert_eq!(code, Some(close::ENDED));
+}
+
+#[tokio::test]
+async fn after_its_close_the_agent_waits_for_the_other_side() {
+    use tokio::io::AsyncWriteExt;
+    let _env = env("decline").await;
+    let mut agent = unattended(ALL).await;
+    let mut v = agent.viewer().await.unwrap();
+    assert!(matches!(v.json().await, AgentToViewer::Ready { .. }));
+    // A record that does not decrypt ends the session; the viewer, not knowing yet, keeps
+    // sending, as it acknowledges frames.
+    v.ws.send(Message::binary(vec![0u8; 64])).await.unwrap();
+    for _ in 0..20 {
+        let sealed = v
+            .sealer
+            .seal(&Payload::Json(V::Keyframe {}).encode())
+            .unwrap();
+        v.ws.send(Message::binary(sealed)).await.unwrap();
+    }
+    // The agent's bye and close are here, unanswered. An agent that dropped its socket
+    // now, with those messages unread, would reset the connection, and a relay writing
+    // to it would end the relay before passing the bye on.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let open = v.ws.get_mut().write_all(&[0x81]).await.is_ok();
+    assert!(
+        open,
+        "the agent closed its socket before the other side did"
+    );
+}
+
 fn sha256(data: &[u8]) -> String {
     Sha256::digest(data)
         .iter()
@@ -793,6 +860,27 @@ async fn assist_asks_first_and_ends_on_disconnect() {
             vec![AgentToViewer::Denied {}, AgentToViewer::Bye {}],
             Some(close::NOT_ALLOWED)
         )
+    );
+
+    // The person closes the assist window: the viewer is told the session ended.
+    let code = ui.new_code(Some(&next_code)).await;
+    let (_, secret) = keys::split_assist_code(&code).unwrap();
+    let ws = server.relay().await;
+    let mut v = Viewer::connect(ws, Mode::Assist, "0042", &secret)
+        .await
+        .unwrap();
+    assert_eq!(v.json().await, AgentToViewer::Waiting {});
+    ui.wait(|m| matches!(m, ToUi::Ask { .. }).then_some(()))
+        .await;
+    ui.tx.send(FromUi::Answer(Answer::ViewOnly)).await.unwrap();
+    assert!(matches!(v.json().await, AgentToViewer::Ready { .. }));
+    v.video().await;
+    // Only the UI's sending side goes, so the session can still write to the UI.
+    drop(ui.tx);
+    let (seen, close_code) = v.until_closed().await;
+    assert_eq!(
+        (seen, close_code),
+        (vec![AgentToViewer::Bye {}], Some(close::ENDED))
     );
 }
 

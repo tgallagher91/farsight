@@ -11,6 +11,7 @@ pub mod ui;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{HANDLE, WIN32_ERROR};
+use windows::Win32::System::Diagnostics::Debug::IMAGE_LOAD_CONFIG_DIRECTORY64;
 use windows::Win32::System::EventLog::{
     EVENTLOG_INFORMATION_TYPE, RegisterEventSourceW, ReportEventW,
 };
@@ -56,9 +57,25 @@ pub fn log_event(text: &str) {
     };
 }
 
-/// Makes `LoadLibrary` search System32 only. The assist exe runs from a downloads folder,
-/// where a planted DLL would otherwise load. This cannot cover the static imports, which
-/// the loader resolves before `main`; those are KnownDLLs or loaded at run time instead.
+/// The image's load configuration. Its `DependentLoadFlags` make the loader resolve the
+/// exe's own static imports from System32 only, but not their imports. The assist exe
+/// runs from a downloads folder, where a DLL planted beside it would otherwise load
+/// before `main`. Imports whose own imports are not KnownDLLs are delay loaded instead;
+/// see `DELAYED` in build.rs. GNU ld 2.44 does not point the PE header at this symbol,
+/// so `./x agent` does, and checks the flags.
+#[used]
+#[allow(non_upper_case_globals)]
+#[unsafe(no_mangle)]
+static _load_config_used: IMAGE_LOAD_CONFIG_DIRECTORY64 = {
+    // SAFETY: a plain struct of integers, for which all zeroes is valid and means "unset".
+    let mut c: IMAGE_LOAD_CONFIG_DIRECTORY64 = unsafe { std::mem::zeroed() };
+    c.Size = size_of::<IMAGE_LOAD_CONFIG_DIRECTORY64>() as u32;
+    c.DependentLoadFlags = LOAD_LIBRARY_SEARCH_SYSTEM32.0 as u16;
+    c
+};
+
+/// Makes `LoadLibrary`, and so the delay loaded imports, search System32 only, for the
+/// DLL and its dependencies.
 pub fn harden_dll_search() {
     // SAFETY: plain call.
     let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
@@ -96,6 +113,7 @@ static NO_CONSOLE: AtomicBool = AtomicBool::new(false);
 pub fn attach_console() {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Storage::FileSystem::*;
+    // SAFETY: plain call; a handle that is not open gives FILE_TYPE_UNKNOWN.
     let valid = |h: HANDLE| !h.is_invalid() && unsafe { GetFileType(h) } != FILE_TYPE_UNKNOWN;
     if valid(HANDLE(std::io::stdout().as_raw_handle())) {
         return;
@@ -259,6 +277,7 @@ pub fn reg_delete_value(root: HKEY, key: &str, name: &str) {
 pub fn reg_delete_tree(root: HKEY, key: &str) {
     // SAFETY: valid string.
     let _ = unsafe { RegDeleteTreeW(root, &HSTRING::from(key)) };
+    // SAFETY: valid string.
     let _ = unsafe { RegDeleteKeyW(root, &HSTRING::from(key)) };
 }
 

@@ -297,20 +297,21 @@ async fn control_loop(
 /// Opens the relay for one viewer and runs the session in its own task.
 fn relay(origin: &str, agent: &Arc<Agent>, target: &str, session: String, operator: String) {
     let Some(permit) = agent.pending_permit() else {
-        platform::log_event("too many viewers waiting; one ignored");
+        session::log_limited("too many viewers waiting; one ignored");
         return;
     };
     let (origin, agent, target) = (origin.to_string(), agent.clone(), target.to_string());
     tokio::spawn(async move {
         match connect(&origin, &format!("/ws/relay/{session}"), MAX_MESSAGE).await {
             Ok(ws) => session::run(agent, ws, target, operator, permit).await,
-            Err(e) => platform::log_event(&e),
+            Err(e) => session::log_limited(&e),
         }
     });
 }
 
-/// Serves sessions for an installed agent. Reconnects for ever.
-pub async fn run_unattended(config: Config) {
+/// Serves sessions for an installed agent, reconnecting, until `stop`. Then ends the
+/// running session, so that the keys and buttons it held are let go, and returns.
+pub async fn run_unattended(config: Config, stop: impl std::future::Future<Output = ()>) {
     let key = match config.signing_key() {
         Ok(k) => k,
         Err(e) => return platform::log_event(&e),
@@ -322,30 +323,37 @@ pub async fn run_unattended(config: Config) {
         config.access_key.clone(),
         config.scope,
     ));
-    let mut backoff = Backoff(MIN_BACKOFF);
-    loop {
-        let origin = &config.server;
-        let opened = open_control(origin, |nonce| AgentToServer::Hello {
-            machine: config.machine.clone(),
-            name: agent.name.clone(),
-            os: agent.os.clone(),
-            version: version(),
-            sig: keys::sign_auth(&key, nonce, origin),
-        })
-        .await;
-        let result = match opened {
-            Ok((ws, ServerToAgent::Welcome { machine })) if machine == config.machine => {
-                backoff.reset();
-                control_loop(ws, origin, &agent, &config.machine, Extra::None).await
+    let serve = async {
+        let mut backoff = Backoff(MIN_BACKOFF);
+        loop {
+            let origin = &config.server;
+            let opened = open_control(origin, |nonce| AgentToServer::Hello {
+                machine: config.machine.clone(),
+                name: agent.name.clone(),
+                os: agent.os.clone(),
+                version: version(),
+                sig: keys::sign_auth(&key, nonce, origin),
+            })
+            .await;
+            let result = match opened {
+                Ok((ws, ServerToAgent::Welcome { machine })) if machine == config.machine => {
+                    backoff.reset();
+                    control_loop(ws, origin, &agent, &config.machine, Extra::None).await
+                }
+                Ok(_) => Err("unexpected reply from the server".into()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = result {
+                platform::log_event(&e);
             }
-            Ok(_) => Err("unexpected reply from the server".into()),
-            Err(e) => Err(e),
-        };
-        if let Err(e) = result {
-            platform::log_event(&e);
+            tokio::time::sleep(backoff.next()).await;
         }
-        tokio::time::sleep(backoff.next()).await;
+    };
+    tokio::select! {
+        () = serve => {}
+        () = stop => {}
     }
+    agent.end(session::STOPPED).await;
 }
 
 /// Serves assist sessions until the UI goes away.
@@ -411,7 +419,7 @@ pub async fn run_assist(server: String, ui: UiLink) {
         () = serve => {}
         () = route => {}
     }
-    agent.end().await;
+    agent.end(session::ASSIST_CLOSED).await;
 }
 
 #[cfg(test)]

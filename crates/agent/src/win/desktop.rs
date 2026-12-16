@@ -27,6 +27,11 @@ impl InputDesktop {
         }
     }
 
+    /// The name of the desktop this thread is attached to, such as `Default` or `Winlogon`.
+    pub fn name(&self) -> String {
+        String::from_utf16_lossy(&self.name)
+    }
+
     /// Re-attaches the calling thread if the input desktop changed. Returns `Ok(true)` if
     /// it did, and `Err` if this process may not open the current input desktop.
     pub fn follow(&mut self) -> Result<bool, windows::core::Error> {
@@ -43,6 +48,7 @@ impl InputDesktop {
         }
         // SAFETY: fails, without effect, if this thread owns windows or hooks.
         if let Err(e) = unsafe { SetThreadDesktop(desk) } {
+            // SAFETY: we opened it, and this thread did not switch to it.
             unsafe { CloseDesktop(desk) }.ok();
             return Err(e);
         }

@@ -2,6 +2,7 @@
 
 use super::desktop::{InputDesktop, per_monitor_dpi};
 use farsight_proto::msg::{Monitor, Notice, ViewerToAgent};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
@@ -296,10 +297,15 @@ impl Input {
         self.report(blocked)
     }
 
+    /// Lets go of everything this agent holds. If the input desktop cannot be opened, as
+    /// the secure desktop cannot in assist mode, it stays tracked for a later try.
     pub fn release_all(&mut self) {
-        if self.desk.follow().is_err() {
-            return;
+        if self.desk.follow().is_ok() {
+            self.send_releases();
         }
+    }
+
+    fn send_releases(&mut self) {
         let mut batch: Vec<INPUT> = self.keys.drain(..).map(|k| key_event(k, true)).collect();
         batch.extend(
             self.buttons
@@ -353,10 +359,22 @@ impl Input {
 }
 
 impl Drop for Input {
+    /// Keeps trying for `RELEASE_TRIES`, for a UAC prompt to close.
     fn drop(&mut self) {
+        let end = Instant::now() + RELEASE_TRIES;
         self.release_all();
+        while (!self.keys.is_empty() || self.buttons.iter().any(Option::is_some))
+            && Instant::now() < end
+        {
+            std::thread::sleep(Duration::from_millis(100));
+            self.release_all();
+        }
+        // Last, on whatever desktop this thread is on, in case that still reaches it.
+        self.send_releases();
     }
 }
+
+const RELEASE_TRIES: Duration = Duration::from_secs(5);
 
 /// The mandatory integrity level RID of a process, such as 0x2000 for medium.
 unsafe fn integrity(process: HANDLE) -> Option<u32> {
@@ -668,6 +686,7 @@ mod tests {
         let v = text_events("a\r\n\t\u{1F600}\u{7}");
         // a: 2, enter: 2, tab: 2, emoji: 2 units x 2, bell: dropped.
         assert_eq!(v.len(), 10);
+        // SAFETY: text_events makes keyboard inputs only.
         let ki = |i: usize| unsafe { v[i].Anonymous.ki };
         assert_eq!(
             (ki(0).wScan, ki(0).dwFlags),

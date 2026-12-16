@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs every build step inside the build image. Usage: ./x check|test|agent|server|web|e2e|all|cargo ARGS...
+# Runs every build step inside the build image. Usage: ./x check|test|agent|server|web|windows|e2e|all|cargo ARGS...
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -23,8 +23,8 @@ run() {
 case "${1:-}" in
   check)
     run cargo fmt --all --check
-    run cargo clippy --locked --workspace --all-targets -- -D warnings
-    run cargo clippy --locked -p farsight -p farsight-proto --all-targets --target "$win" -- -D warnings
+    run cargo clippy --locked --workspace --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
+    run cargo clippy --locked -p farsight -p farsight-proto --all-targets --target "$win" -- -D warnings -D clippy::undocumented_unsafe_blocks
     run cargo clippy --locked -p farsight-proto --target wasm32-unknown-unknown --features wasm -- -D warnings
     run cargo clippy --locked -p farsight-proto --target wasm32-unknown-unknown --all-features -- -D warnings
     ;;
@@ -39,10 +39,19 @@ case "${1:-}" in
   agent)
     run cargo build --locked --release -p farsight --target "$win"
     cp "$cache/target/$win/release/farsight.exe" dist/
+    addr=$(run x86_64-w64-mingw32-nm dist/farsight.exe | sed -n 's/ R _load_config_used$//p')
+    run perl crates/agent/post-link.pl dist/farsight.exe "$addr"
     dlls=$(run x86_64-w64-mingw32-objdump -p dist/farsight.exe | sed -n 's/.*DLL Name: //p')
     echo "dist/farsight.exe imports: ${dlls//$'\n'/ }"
     if grep -qiE 'libgcc|libwinpthread|libstdc' <<<"$dlls"; then
       echo "error: dist/farsight.exe depends on a mingw runtime DLL" >&2
+      exit 1
+    fi
+    # Static imports that tests/windows/dll-planting.ps1 found safe from planting. Anything
+    # else must be delay loaded (DELAYED in crates/agent/build.rs) or tested and added here.
+    other=$(grep -viE '^(advapi32|bcryptprimitives|combase|gdi32|kernel32|msvcrt|ntdll|ole32|oleaut32|rpcrt4|shell32|user32|ws2_32|api-ms-win-core-[a-z0-9-]+)\.dll$' <<<"$dlls" || true)
+    if [ -n "$other" ]; then
+      echo "error: dist/farsight.exe imports DLLs that are not on the allowed list: ${other//$'\n'/ }" >&2
       exit 1
     fi
     run cargo about generate --locked --fail --manifest-path crates/agent/Cargo.toml \
@@ -65,6 +74,23 @@ case "${1:-}" in
     run cargo rustc --locked --release -p farsight-proto --target wasm32-unknown-unknown --features wasm --crate-type cdylib
     run wasm-bindgen --target web --out-dir web/pkg /cache/target/wasm32-unknown-unknown/release/farsight_proto.wasm
     ;;
+  windows)
+    # What the Windows runner tests need, in dist/: the agent, the server for Windows,
+    # the agent's unit tests built for Windows, web/pkg, and for the DLL planting test
+    # the agent without its DLL search hardening.
+    run env FARSIGHT_UNHARDENED=1 cargo build --locked --release -p farsight --target "$win"
+    mkdir -p dist/unhardened
+    cp "$cache/target/$win/release/farsight.exe" dist/unhardened/
+    "$0" agent
+    "$0" web
+    run cargo build --locked --release -p farsight-server --target "$win"
+    cp "$cache/target/$win/release/farsight-server.exe" dist/
+    rm -rf dist/unit && mkdir -p dist/unit
+    run cargo test --locked --release --no-run -p farsight -p farsight-proto --target "$win" \
+      --message-format=json | sed -n 's|.*"executable":"/cache/\([^"]*\)".*|\1|p' |
+      while read -r exe; do cp "$cache/$exe" dist/unit/; done
+    ls dist/unit
+    ;;
   e2e)
     # The server and the agent with its test pattern, driven through the web page in
     # headless Chromium from the Playwright image. `./x e2e measure` measures instead.
@@ -83,7 +109,7 @@ case "${1:-}" in
     run cargo "$@"
     ;;
   *)
-    echo "usage: ./x check|test|agent|server|web|e2e|all|cargo ARGS..." >&2
+    echo "usage: ./x check|test|agent|server|web|windows|e2e|all|cargo ARGS..." >&2
     exit 2
     ;;
 esac
