@@ -412,7 +412,7 @@ pub fn enroll(
 /// Runs an unattended agent from a configuration file, for ever.
 pub fn run_unattended(config: &std::path::Path) -> Result<(), String> {
     let config = crate::config::Config::load(config)?;
-    crate::runtime().block_on(crate::net::run_unattended(config));
+    crate::runtime().block_on(crate::net::run_unattended(config, std::future::pending()));
     Ok(())
 }
 

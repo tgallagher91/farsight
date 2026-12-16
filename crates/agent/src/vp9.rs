@@ -46,6 +46,8 @@ impl Encoder {
         // SAFETY: both structs are plain C data for which all-zero is valid; libvpx fills them.
         let (mut cfg, mut ctx): (sys::vpx_codec_enc_cfg_t, Box<sys::vpx_codec_ctx_t>) =
             unsafe { (std::mem::zeroed(), Box::new(std::mem::zeroed())) };
+        // SAFETY: `cfg` and `ctx` outlive the calls, and `ctx` is boxed, so the address that
+        // libvpx keeps after init stays valid. A failed init leaves nothing to destroy.
         unsafe {
             let iface = sys::vpx_codec_vp9_cx();
             check(sys::vpx_codec_enc_config_default(iface, &mut cfg, 0), None)?;
@@ -129,6 +131,7 @@ impl Encoder {
         // SAFETY: all-zero is a valid vpx_image_t, and the planes were checked above.
         // libvpx only reads the planes, and only during vpx_codec_encode.
         let mut img: sys::vpx_image_t = unsafe { std::mem::zeroed() };
+        // SAFETY: as above; `img` and `y` outlive the encode below.
         let wrapped = unsafe {
             sys::vpx_img_wrap(
                 &mut img,
@@ -150,6 +153,7 @@ impl Encoder {
         } else {
             0
         };
+        // SAFETY: the encoder is initialised and `img` points at planes of the size it says.
         let err = unsafe {
             sys::vpx_codec_encode(
                 &mut *self.ctx,
@@ -173,6 +177,7 @@ impl Encoder {
             }
             // SAFETY: kind says the union holds a frame; buf points to sz bytes.
             let frame = unsafe { &pkt.data.frame };
+            // SAFETY: as above.
             let data = unsafe { std::slice::from_raw_parts(frame.buf as *const u8, frame.sz) };
             packets.push(Packet {
                 data: data.to_vec(),

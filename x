@@ -23,8 +23,8 @@ run() {
 case "${1:-}" in
   check)
     run cargo fmt --all --check
-    run cargo clippy --locked --workspace --all-targets -- -D warnings
-    run cargo clippy --locked -p farsight -p farsight-proto --all-targets --target "$win" -- -D warnings
+    run cargo clippy --locked --workspace --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
+    run cargo clippy --locked -p farsight -p farsight-proto --all-targets --target "$win" -- -D warnings -D clippy::undocumented_unsafe_blocks
     run cargo clippy --locked -p farsight-proto --target wasm32-unknown-unknown --features wasm -- -D warnings
     run cargo clippy --locked -p farsight-proto --target wasm32-unknown-unknown --all-features -- -D warnings
     ;;
@@ -49,7 +49,7 @@ case "${1:-}" in
     fi
     # Static imports that tests/windows/dll-planting.ps1 found safe from planting. Anything
     # else must be delay loaded (DELAYED in crates/agent/build.rs) or tested and added here.
-    other=$(grep -viE '^(advapi32|bcryptprimitives|combase|crypt32|gdi32|kernel32|msvcrt|ntdll|ole32|oleaut32|rpcrt4|shell32|user32|ws2_32|api-ms-win-core-[a-z0-9-]+)\.dll$' <<<"$dlls" || true)
+    other=$(grep -viE '^(advapi32|bcryptprimitives|combase|gdi32|kernel32|msvcrt|ntdll|ole32|oleaut32|rpcrt4|shell32|user32|ws2_32|api-ms-win-core-[a-z0-9-]+)\.dll$' <<<"$dlls" || true)
     if [ -n "$other" ]; then
       echo "error: dist/farsight.exe imports DLLs that are not on the allowed list: ${other//$'\n'/ }" >&2
       exit 1

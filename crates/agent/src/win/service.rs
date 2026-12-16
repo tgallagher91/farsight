@@ -5,6 +5,11 @@
 //! may open, and the service calls `SendSAS(FALSE)`. Called that way from session 0 it
 //! reaches the console session, as tests/windows shows on Windows Server 2022 and 2025.
 //! Impersonating its own token set to the console session instead did nothing there.
+//!
+//! Stopping: the service hands the host an unnamed event as its stdin. Setting it makes
+//! the host end its session, which lets go of held keys and buttons, and exit. The
+//! service waits up to `HOST_EXIT` for that before closing the job, which ends the host
+//! in any case.
 
 use super::spawn::{launch, user_token};
 use super::{NAME, Owned, Sddl, log_event, reg_dword, system_fn};
@@ -29,6 +34,8 @@ const POLL: Duration = Duration::from_secs(3);
 /// A host that ran this long before exiting resets the back-off.
 const STABLE: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// How long a host may take to end its session when asked to stop.
+const HOST_EXIT: Duration = Duration::from_secs(2);
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -72,7 +79,10 @@ fn serve() -> Result<(), String> {
     let (stop_raw, wake_raw) = (stop.0.0 as usize, wake.0.0 as usize);
     let status = service_control_handler::register(NAME, move |control| {
         let signal = |raw: usize| {
-            // SAFETY: the events live until `serve` returns, after the service stops.
+            // SAFETY: the events live until `serve` returns. A control that the service
+            // manager dispatches as `serve` returns could reach a closed handle, or one
+            // reused since; SetEvent then fails or sets an unrelated event in this process,
+            // which is about to exit.
             let _ = unsafe { SetEvent(HANDLE(raw as _)) };
             ServiceControlHandlerResult::NoError
         };
@@ -121,7 +131,20 @@ struct Host {
     process: Owned,
     /// Closing it ends the host and the `ui` it started.
     _job: Owned,
+    /// The host's stdin: set it to ask the host to stop.
+    stop: Owned,
     started: Instant,
+}
+
+impl Drop for Host {
+    /// Asks the host to stop and gives it `HOST_EXIT` to do so; the job then ends it.
+    fn drop(&mut self) {
+        // SAFETY: both handles are valid while `self` lives.
+        unsafe {
+            let _ = SetEvent(self.stop.0);
+            WaitForSingleObject(self.process.0, HOST_EXIT.as_millis() as u32);
+        }
+    }
 }
 
 /// Runs until `stop` is set. Keeps one host in the console session, restarted when the
@@ -134,8 +157,11 @@ fn supervise(stop: &Owned, wake: &Owned, cad: &Owned) {
     loop {
         // SAFETY: plain call.
         let console = unsafe { WTSGetActiveConsoleSessionId() };
-        // 0xFFFFFFFF: the console is attaching or detaching. Keep things as they are.
-        let want = (console != u32::MAX).then(|| (console, user_token(console).is_some()));
+        // 0xFFFFFFFF: the console is attaching or detaching. Keep things as they are, and
+        // also when it is unknown whether someone is logged on.
+        let want = (console != u32::MAX)
+            .then(|| user_token(console).ok().map(|t| (console, t.is_some())))
+            .flatten();
         if let Some(h) = &host {
             // SAFETY: the process handle is valid while `h` lives.
             let exited = unsafe { WaitForSingleObject(h.process.0, 0) } == WAIT_OBJECT_0;
@@ -162,12 +188,17 @@ fn supervise(stop: &Owned, wake: &Owned, cad: &Owned) {
             && let Some(key) = want
             && Instant::now() >= not_before
         {
-            match session_token(key.0).and_then(|t| launch(t.0, "host", None)) {
-                Ok((process, job)) => {
+            let started = stop_event().and_then(|stop| {
+                let (process, job) = launch(session_token(key.0)?.0, "host", Some(stop.0), None)?;
+                Ok((process, job, stop))
+            });
+            match started {
+                Ok((process, job, stop)) => {
                     host = Some(Host {
                         key,
                         process,
                         _job: job,
+                        stop,
                         started: Instant::now(),
                     })
                 }
@@ -196,6 +227,41 @@ fn supervise(stop: &Owned, wake: &Owned, cad: &Owned) {
             // WAIT_FAILED should not happen; do not spin if it does.
             u32::MAX => std::thread::sleep(POLL),
             _ => {}
+        }
+    }
+}
+
+/// An unnamed, inheritable, manual-reset event for the host's stdin.
+fn stop_event() -> Result<Owned, String> {
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: true.into(),
+    };
+    // SAFETY: valid attributes; the handle is closed by `Owned`.
+    unsafe { CreateEventW(Some(&sa), true, false, None) }
+        .map(Owned)
+        .map_err(|e| format!("stop event: {e}"))
+}
+
+/// Called in the host: resolves when the service asks it to stop, by setting the event it
+/// passed as stdin. Never resolves if there is none, as when the host runs some other way.
+pub fn stop_requested() -> impl std::future::Future<Output = ()> {
+    use std::os::windows::io::AsRawHandle;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let stdin = std::io::stdin().as_raw_handle() as usize;
+    std::thread::spawn(move || {
+        // SAFETY: waiting on a handle this process never closes.
+        match unsafe { WaitForSingleObject(HANDLE(stdin as _), INFINITE) } {
+            WAIT_OBJECT_0 => drop(tx.send(())),
+            _ => log_event(
+                "Farsight host: no stop event from the service, so it cannot stop cleanly.",
+            ),
+        }
+    });
+    async move {
+        if rx.await.is_err() {
+            std::future::pending::<()>().await;
         }
     }
 }

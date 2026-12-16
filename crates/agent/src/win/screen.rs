@@ -307,6 +307,7 @@ impl Screen {
             return Err(Notice::NoMonitor);
         };
         self.active = o.monitor.id;
+        // SAFETY: `o` comes from the factory enumerated just now.
         let cap = unsafe { duplicate(o) }.map_err(|e| failed(&mut self.stats, e))?;
         self.cap = Some(cap);
         self.need_full = true;

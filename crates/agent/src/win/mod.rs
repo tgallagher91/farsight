@@ -113,6 +113,7 @@ static NO_CONSOLE: AtomicBool = AtomicBool::new(false);
 pub fn attach_console() {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Storage::FileSystem::*;
+    // SAFETY: plain call; a handle that is not open gives FILE_TYPE_UNKNOWN.
     let valid = |h: HANDLE| !h.is_invalid() && unsafe { GetFileType(h) } != FILE_TYPE_UNKNOWN;
     if valid(HANDLE(std::io::stdout().as_raw_handle())) {
         return;
@@ -276,6 +277,7 @@ pub fn reg_delete_value(root: HKEY, key: &str, name: &str) {
 pub fn reg_delete_tree(root: HKEY, key: &str) {
     // SAFETY: valid string.
     let _ = unsafe { RegDeleteTreeW(root, &HSTRING::from(key)) };
+    // SAFETY: valid string.
     let _ = unsafe { RegDeleteKeyW(root, &HSTRING::from(key)) };
 }
 

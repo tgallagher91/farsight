@@ -26,12 +26,48 @@ fn main() {
 }
 
 /// Imports that are not KnownDLLs and themselves import DLLs that are not, such as
-/// secur32 (sspicli) and ncrypt (ntasn1), with every function any crate here uses. The
+/// secur32 (sspicli), ncrypt (ntasn1) and crypt32 (msasn1 on some versions), with every
+/// function any crate here uses. The
 /// load configuration covers only the exe's own imports, and before `main` the loader
 /// would take theirs from the exe's folder. Delay loaded, they load on first use, after
 /// `main` has restricted the search to System32. `./x agent` checks that none of them
 /// is still imported directly, which happens when a crate starts using another function.
-const DELAYED: [(&str, &[&str]); 5] = [
+const DELAYED: [(&str, &[&str]); 6] = [
+    (
+        "crypt32",
+        &[
+            "CertAddCertificateContextToStore",
+            "CertAddEncodedCTLToStore",
+            "CertAddEncodedCertificateToStore",
+            "CertCloseStore",
+            "CertCreateCTLEntryFromCertificateContextProperties",
+            "CertCreateCertificateContext",
+            "CertDeleteCertificateFromStore",
+            "CertDuplicateCertificateChain",
+            "CertDuplicateCertificateContext",
+            "CertDuplicateStore",
+            "CertEnumCertificatesInStore",
+            "CertFreeCTLContext",
+            "CertFreeCertificateChain",
+            "CertFreeCertificateContext",
+            "CertGetCertificateChain",
+            "CertGetCertificateContextProperty",
+            "CertGetEnhancedKeyUsage",
+            "CertOpenStore",
+            "CertSetCertificateContextProperty",
+            "CertVerifyCertificateChainPolicy",
+            "CertVerifyTimeValidity",
+            "CryptAcquireCertificatePrivateKey",
+            "CryptBinaryToStringA",
+            "CryptDecodeObjectEx",
+            "CryptEncodeObjectEx",
+            "CryptHashCertificate",
+            "CryptMsgEncodeAndSignCTL",
+            "CryptStringToBinaryA",
+            "PFXExportCertStore",
+            "PFXImportCertStore",
+        ],
+    ),
     ("d3d11", &["D3D11CreateDevice"]),
     ("dxgi", &["CreateDXGIFactory1"]),
     ("ncrypt", &["NCryptFreeObject"]),

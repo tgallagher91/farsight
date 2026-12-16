@@ -117,9 +117,60 @@ impl CodeLimit {
     }
 }
 
+/// Event log lines about viewers that never became sessions: at most `LOG_BURST` a minute,
+/// so that a server sending bogus `connect` messages cannot fill the event log.
+pub struct LogLimit {
+    start: Option<Instant>,
+    logged: u32,
+    dropped: u32,
+}
+
+const LOG_BURST: u32 = 10;
+const LOG_WINDOW: Duration = Duration::from_secs(60);
+
+impl LogLimit {
+    pub const fn new() -> Self {
+        LogLimit {
+            start: None,
+            logged: 0,
+            dropped: 0,
+        }
+    }
+
+    /// `Some(n)`: log this one, after saying that the `n` before it were left out.
+    pub fn allow(&mut self, now: Instant) -> Option<u32> {
+        if self
+            .start
+            .is_none_or(|s| now.duration_since(s) >= LOG_WINDOW)
+        {
+            self.start = Some(now);
+            self.logged = 0;
+        }
+        if self.logged == LOG_BURST {
+            self.dropped += 1;
+            return None;
+        }
+        self.logged += 1;
+        Some(std::mem::take(&mut self.dropped))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn at_most_ten_log_lines_a_minute() {
+        let t0 = Instant::now();
+        let mut l = LogLimit::new();
+        for _ in 0..10 {
+            assert_eq!(l.allow(t0), Some(0));
+        }
+        assert_eq!(l.allow(t0), None);
+        assert_eq!(l.allow(t0 + Duration::from_secs(59)), None);
+        assert_eq!(l.allow(t0 + Duration::from_secs(60)), Some(2));
+        assert_eq!(l.allow(t0 + Duration::from_secs(61)), Some(0));
+    }
 
     #[test]
     fn five_key_failures_in_a_minute_pause_for_a_minute() {

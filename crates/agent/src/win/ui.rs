@@ -83,7 +83,14 @@ struct App {
     /// The code the Copy button copies.
     code: RefCell<String>,
     address: RefCell<Option<String>>,
+    /// Each window's fonts, made for its DPI.
+    fonts: RefCell<Vec<(HWND, Fonts)>>,
 }
+
+/// What `bridge` has for the UI thread. WM_EVENT carries nothing but "look here", so a
+/// message that another program posts to the hub window can do no more than that.
+static EVENTS: std::sync::Mutex<std::collections::VecDeque<Option<ToUi>>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
 
 thread_local! {
     static APP: App = App::default();
@@ -180,14 +187,9 @@ fn bridge(
     mut files: Files,
 ) {
     let post = |ev: Option<ToUi>| {
-        let p = Box::into_raw(Box::new(ev));
-        // SAFETY: on success the hub window procedure takes ownership of `p`.
-        let sent =
-            unsafe { PostMessageW(Some(HWND(hub as _)), WM_EVENT, WPARAM(0), LPARAM(p as _)) };
-        if sent.is_err() {
-            // SAFETY: not posted, so still ours.
-            drop(unsafe { Box::from_raw(p) });
-        }
+        EVENTS.lock().unwrap().push_back(ev);
+        // SAFETY: plain call; a window that is gone makes it fail harmlessly.
+        let _ = unsafe { PostMessageW(Some(HWND(hub as _)), WM_EVENT, WPARAM(0), LPARAM(0)) };
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -349,6 +351,7 @@ unsafe fn window(class: &str, title: &str, style: WINDOW_STYLE) -> Option<HWND> 
 }
 
 unsafe fn child(parent: HWND, class: PCWSTR, text: &str, style: u32, id: i32) -> HWND {
+    // SAFETY: as in `child_ex`.
     unsafe { child_ex(parent, WINDOW_EX_STYLE::default(), class, text, style, id) }
 }
 
@@ -381,16 +384,19 @@ unsafe fn child_ex(
 }
 
 unsafe fn item(h: HWND, id: i32) -> HWND {
+    // SAFETY: plain call; an unknown id gives a null handle.
     unsafe { GetDlgItem(Some(h), id).unwrap_or_default() }
 }
 
 unsafe fn set_text(h: HWND, id: i32, text: &str) {
+    // SAFETY: the string lives for the call.
     unsafe {
         let _ = SetWindowTextW(item(h, id), &HSTRING::from(text));
     }
 }
 
 unsafe fn text_of(h: HWND) -> String {
+    // SAFETY: the buffer is as long as the length passed.
     unsafe {
         let mut buf = vec![0u16; GetWindowTextLengthW(h) as usize + 1];
         let n = GetWindowTextW(h, &mut buf);
@@ -406,14 +412,18 @@ struct Fonts {
 }
 
 unsafe fn fonts(h: HWND) -> (u32, HFONT, HFONT) {
-    // SAFETY: GWLP_USERDATA of our windows holds a `Fonts` box or nothing.
+    // SAFETY: plain GDI calls; the fonts are deleted when replaced or in `free_fonts`.
     unsafe {
         let dpi = GetDpiForWindow(h).max(96);
-        let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut Fonts;
-        if let Some(f) = p.as_ref()
-            && f.dpi == dpi
+        let known = APP.with(|a| {
+            let fonts = a.fonts.borrow();
+            let f = fonts.iter().find(|(w, _)| *w == h).map(|(_, f)| f);
+            f.map(|f| (f.dpi, f.normal, f.big))
+        });
+        if let Some(f) = known
+            && f.0 == dpi
         {
-            return (dpi, f.normal, f.big);
+            return f;
         }
         let mut m = NONCLIENTMETRICSW {
             cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
@@ -431,27 +441,22 @@ unsafe fn fonts(h: HWND) -> (u32, HFONT, HFONT) {
         lf.lfHeight = lf.lfHeight * 5 / 2;
         lf.lfWeight = 600;
         let big = CreateFontIndirectW(&lf);
+        free_fonts(h);
         let new = Fonts { dpi, normal, big };
-        match p.as_mut() {
-            Some(old) => {
-                let _ = DeleteObject(old.normal.into());
-                let _ = DeleteObject(old.big.into());
-                *old = new;
-            }
-            None => {
-                SetWindowLongPtrW(h, GWLP_USERDATA, Box::into_raw(Box::new(new)) as isize);
-            }
-        }
+        APP.with(|a| a.fonts.borrow_mut().push((h, new)));
         (dpi, normal, big)
     }
 }
 
 unsafe fn free_fonts(h: HWND) {
-    // SAFETY: see `fonts`.
-    unsafe {
-        let p = SetWindowLongPtrW(h, GWLP_USERDATA, 0) as *mut Fonts;
-        if !p.is_null() {
-            let f = Box::from_raw(p);
+    let old = APP.with(|a| {
+        let mut fonts = a.fonts.borrow_mut();
+        let i = fonts.iter().position(|(w, _)| *w == h)?;
+        Some(fonts.swap_remove(i).1)
+    });
+    if let Some(f) = old {
+        // SAFETY: fonts this thread made, which no window uses any more.
+        unsafe {
             let _ = DeleteObject(f.normal.into());
             let _ = DeleteObject(f.big.into());
         }
@@ -487,6 +492,7 @@ unsafe fn measure(h: HWND, font: HFONT, text: &str, width: i32) -> (i32, i32) {
 }
 
 unsafe fn place(h: HWND, id: i32, font: HFONT, x: i32, y: i32, w: i32, height: i32) {
+    // SAFETY: plain calls on a child of `h`, on its thread.
     unsafe {
         let c = item(h, id);
         SendMessageW(
@@ -501,6 +507,7 @@ unsafe fn place(h: HWND, id: i32, font: HFONT, x: i32, y: i32, w: i32, height: i
 
 /// Places wrapped text and returns the y below it.
 unsafe fn place_text(h: HWND, id: i32, font: HFONT, x: i32, y: i32, w: i32) -> i32 {
+    // SAFETY: as in `place` and `measure`.
     unsafe {
         let height = measure(h, font, &text_of(item(h, id)), w).1;
         place(h, id, font, x, y, w, height);
@@ -509,6 +516,7 @@ unsafe fn place_text(h: HWND, id: i32, font: HFONT, x: i32, y: i32, w: i32) -> i
 }
 
 unsafe fn button_width(h: HWND, font: HFONT, id: i32, dpi: u32) -> i32 {
+    // SAFETY: as in `measure`.
     unsafe { (measure(h, font, &text_of(item(h, id)), 0).0 + scale(24, dpi)).max(scale(88, dpi)) }
 }
 
@@ -517,6 +525,7 @@ fn scale(v: i32, dpi: u32) -> i32 {
 }
 
 unsafe fn resize_client(h: HWND, dpi: u32, w: i32, height: i32) {
+    // SAFETY: plain calls with valid out pointers, on the window's thread.
     unsafe {
         let style = WINDOW_STYLE(GetWindowLongPtrW(h, GWL_STYLE) as u32);
         let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(h, GWL_EXSTYLE) as u32);
@@ -532,6 +541,7 @@ unsafe fn resize_client(h: HWND, dpi: u32, w: i32, height: i32) {
 }
 
 unsafe fn work_area(h: HWND) -> RECT {
+    // SAFETY: plain calls with valid out pointers.
     unsafe {
         let mut r = RECT::default();
         let _ = GetWindowRect(h, &mut r);
@@ -545,6 +555,7 @@ unsafe fn work_area(h: HWND) -> RECT {
 }
 
 unsafe fn centre(h: HWND) {
+    // SAFETY: plain calls with valid out pointers, on the window's thread.
     unsafe {
         let (mut r, work) = (RECT::default(), work_area(h));
         let _ = GetWindowRect(h, &mut r);
@@ -564,6 +575,7 @@ unsafe fn centre(h: HWND) {
 
 /// Moves `h` back inside the work area of the nearest monitor.
 unsafe fn keep_visible(h: HWND) {
+    // SAFETY: plain calls with valid out pointers, on the window's thread.
     unsafe {
         let (mut r, work) = (RECT::default(), work_area(h));
         let _ = GetWindowRect(h, &mut r);
@@ -621,10 +633,17 @@ fn quit() {
 }
 
 unsafe extern "system" fn hub_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // SAFETY: WM_EVENT carries a box from `bridge`, taken back exactly once here.
+    // SAFETY: messages for our hub window, on its thread.
     unsafe {
         match msg {
-            WM_EVENT => handle(*Box::from_raw(lp.0 as *mut Option<ToUi>)),
+            WM_EVENT => {
+                // Not locked while handling: that can run a dialog, which comes back here.
+                loop {
+                    let next = EVENTS.lock().unwrap().pop_front();
+                    let Some(ev) = next else { break };
+                    handle(ev);
+                }
+            }
             WM_CLIPBOARDUPDATE => {
                 if let Some(m) = clipboard::changed(h) {
                     send(m);
@@ -637,6 +656,7 @@ unsafe extern "system" fn hub_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
 }
 
 unsafe fn handle(ev: Option<ToUi>) {
+    // SAFETY: called on the UI thread, which owns every window used here.
     unsafe {
         match ev {
             None => quit(),
@@ -667,6 +687,7 @@ unsafe fn handle(ev: Option<ToUi>) {
 // Assist window.
 
 unsafe fn create_assist(server: &str) {
+    // SAFETY: plain calls on the UI thread; the strings live for each call.
     unsafe {
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
         let Some(h) = window(ASSIST_CLASS, "Farsight", style) else {
@@ -753,6 +774,7 @@ unsafe fn update_assist(state: CodeState) {
 }
 
 unsafe fn layout_assist(h: HWND) {
+    // SAFETY: plain calls on our window and its children, on their thread.
     unsafe {
         let (dpi, font, big) = fonts(h);
         let s = |v| scale(v, dpi);
@@ -1064,6 +1086,7 @@ unsafe fn hide_banner() {
 }
 
 unsafe fn layout_banner(h: HWND) {
+    // SAFETY: plain calls on our window and its children, on their thread.
     unsafe {
         let (dpi, font, _) = fonts(h);
         let s = |v| scale(v, dpi);
@@ -1087,6 +1110,7 @@ unsafe fn layout_banner(h: HWND) {
 
 /// Puts the banner back on top, shown, and on screen.
 unsafe fn reassert(h: HWND) {
+    // SAFETY: plain calls on our banner, on its thread.
     unsafe {
         if IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() {
             let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
@@ -1140,6 +1164,7 @@ unsafe extern "system" fn banner_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 // Server address window.
 
 unsafe fn layout_server(h: HWND) {
+    // SAFETY: plain calls on our window and its children, on their thread.
     unsafe {
         let (dpi, font, _) = fonts(h);
         let s = |v| scale(v, dpi);

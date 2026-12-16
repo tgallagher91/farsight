@@ -48,6 +48,7 @@ impl InputDesktop {
         }
         // SAFETY: fails, without effect, if this thread owns windows or hooks.
         if let Err(e) = unsafe { SetThreadDesktop(desk) } {
+            // SAFETY: we opened it, and this thread did not switch to it.
             unsafe { CloseDesktop(desk) }.ok();
             return Err(e);
         }

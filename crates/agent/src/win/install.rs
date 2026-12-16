@@ -53,6 +53,8 @@ fn read_config(path: &Path) -> Result<Option<Config>, String> {
 
 pub fn install(a: &InstallArgs) -> Result<(), String> {
     require_admin("install")?;
+    // First, so that the file cannot change from here on.
+    let image = running_image()?;
     let dir = install_dir()?;
     let old = read_config(&dir.join(CONFIG))?;
     let updating = old.is_some();
@@ -126,8 +128,9 @@ pub fn install(a: &InstallArgs) -> Result<(), String> {
 
     stop_service()?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    protect_dir(&dir)?;
     let exe = dir.join(EXE);
-    copy_self(&exe)?;
+    copy_self(&image, &exe)?;
     write_config(&dir, &config)?;
     register(&exe, &dir, a.no_cad)?;
     install_service(&exe)?;
@@ -284,25 +287,158 @@ fn computer_name() -> Result<String, String> {
     Ok(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
-/// Copies the running exe to `target`. A running copy of the old one cannot be
-/// overwritten but can be renamed, so that is the fallback.
-fn copy_self(target: &Path) -> Result<(), String> {
-    let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a.as_os_str().eq_ignore_ascii_case(b.as_os_str()),
-        _ => false,
+/// The file this process runs from, opened so that nobody can write, rename or delete it
+/// while it is open. A running exe can be renamed and another file put under its name, so
+/// the file is matched to the running image itself, not by its name.
+fn running_image() -> Result<File, String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Memory::*;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let err = |e: &dyn std::fmt::Display| format!("{}: {e}", exe.display());
+    // SAFETY: valid name; the handle is owned by the File.
+    let file = unsafe {
+        let h = CreateFileW(
+            &HSTRING::from(exe.as_os_str()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        .map_err(|e| err(&e))?;
+        File::from_raw_handle(h.0)
     };
-    if same(&me, target) {
+    // ntdll's NtAreMappedFilesTheSame(image view, other view): STATUS_SUCCESS when both
+    // views map the same file, whatever names it has had.
+    type Same = unsafe extern "system" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> i32;
+    // SAFETY: the signature matches ntdll's.
+    let same = unsafe { super::system_fn::<Same>("ntdll.dll", c"NtAreMappedFilesTheSame") }
+        .ok_or("ntdll.dll has no NtAreMappedFilesTheSame")?;
+    // SAFETY: the mapping and the view are released before returning, and the image base
+    // is this process's own module.
+    let status = unsafe {
+        let mapping = Owned(
+            CreateFileMappingW(
+                HANDLE(file.as_raw_handle()),
+                None,
+                PAGE_READONLY,
+                0,
+                0,
+                None,
+            )
+            .map_err(|e| err(&e))?,
+        );
+        let view = MapViewOfFile(mapping.0, FILE_MAP_READ, 0, 0, 1);
+        if view.Value.is_null() {
+            return Err(err(&windows::core::Error::from_thread()));
+        }
+        let base = GetModuleHandleW(None).map_err(|e| err(&e))?;
+        let status = same(base.0, view.Value);
+        let _ = UnmapViewOfFile(view);
+        status
+    };
+    if status != 0 {
+        return Err(format!(
+            "{} is no longer the program that is running: it was moved or replaced. \
+             Check where it came from, and run it again.",
+            exe.display()
+        ));
+    }
+    Ok(file)
+}
+
+/// Volume and file id, the same for every name of one file.
+fn file_id(f: &File) -> Option<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle;
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: the buffer is a FILE_ID_INFO of the size passed.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(f.as_raw_handle()),
+            FileIdInfo,
+            (&raw mut id).cast(),
+            size_of_val(&id) as u32,
+        )
+    }
+    .ok()?;
+    Some((id.VolumeSerialNumber, id.FileId.Identifier))
+}
+
+/// Gives the install folder an owner and DACL of its own, whatever it had before:
+/// SYSTEM and Administrators may change it, other users may only read and run.
+fn protect_dir(dir: &Path) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
+    use windows::Win32::Security::*;
+    let err = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
+    // SAFETY: valid name; the handle is owned by the File. A reparse point is opened
+    // itself, not followed.
+    let handle = unsafe {
+        let h = CreateFileW(
+            &HSTRING::from(dir.as_os_str()),
+            (READ_CONTROL | WRITE_DAC | WRITE_OWNER).0 | FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        .map_err(|e| err(&e))?;
+        File::from_raw_handle(h.0)
+    };
+    let meta = handle.metadata().map_err(|e| err(&e))?;
+    use std::os::windows::fs::MetadataExt;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(err(&"not a plain folder; remove it and install again"));
+    }
+    // Users: read, list and run (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE).
+    let sd = Sddl::new("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)")?;
+    let (mut owner, mut dacl) = (PSID::default(), std::ptr::null_mut());
+    let (mut defaulted, mut present) = (false.into(), false.into());
+    // SAFETY: `owner` and `dacl` point into `sd`, which outlives their use.
+    unsafe {
+        GetSecurityDescriptorOwner(sd.0, &mut owner, &mut defaulted).map_err(|e| err(&e))?;
+        GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted)
+            .map_err(|e| err(&e))?;
+        SetSecurityInfo(
+            HANDLE(handle.as_raw_handle()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION
+                | DACL_SECURITY_INFORMATION
+                | PROTECTED_DACL_SECURITY_INFORMATION,
+            Some(owner),
+            None,
+            Some(dacl),
+            None,
+        )
+        .ok()
+        .map_err(|e| err(&e))
+    }
+}
+
+/// Copies `image`, the running exe, to `target`. A running copy of the old one cannot be
+/// overwritten but can be renamed, so that is the fallback.
+fn copy_self(image: &File, target: &Path) -> Result<(), String> {
+    if File::open(target).is_ok_and(|t| file_id(&t).is_some() && file_id(&t) == file_id(image)) {
         return Ok(());
     }
     let (new, old) = (target.with_extension("new"), target.with_extension("old"));
     let err = |e: std::io::Error| format!("{}: {e}", target.display());
     remove_or_schedule(&old);
-    std::fs::copy(&me, &new).map_err(err)?;
-    // The copy carries the download's mark of the web; the installed program should not.
-    let mut zone = new.clone().into_os_string();
-    zone.push(":Zone.Identifier");
-    let _ = std::fs::remove_file(zone);
+    remove_or_schedule(&new);
+    // A new file, which takes the folder's permissions and none of the source's streams,
+    // such as the download's mark of the web.
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&new)
+        .map_err(err)?;
+    std::io::copy(&mut &*image, &mut out)
+        .and_then(|_| out.sync_all())
+        .map_err(err)?;
+    drop(out);
     if std::fs::rename(&new, target).is_err() {
         std::fs::rename(target, &old).map_err(err)?;
         std::fs::rename(&new, target).map_err(err)?;

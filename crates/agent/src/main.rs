@@ -219,8 +219,11 @@ fn runtime() -> tokio::runtime::Runtime {
 fn main() {
     #[cfg(windows)]
     win::harden_dll_search();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let cmd = match parse(&args) {
+    let args = std::env::args_os().skip(1).map(|a| {
+        a.into_string()
+            .map_err(|a| format!("not valid Unicode: {}", a.to_string_lossy()))
+    });
+    let cmd = match args.collect::<Result<Vec<_>, _>>().and_then(|a| parse(&a)) {
         Ok(cmd) => cmd,
         Err(e) => {
             // Without a console the message would vanish, as it did from cmd and PowerShell.
@@ -288,7 +291,7 @@ fn platform_main(cmd: Cmd) -> Result<(), String> {
         Cmd::Service => win::service::run().inspect_err(|e| win::log_event(e)),
         Cmd::Host => {
             let config = win::install::load_config().inspect_err(|e| win::log_event(e))?;
-            runtime().block_on(net::run_unattended(config));
+            runtime().block_on(net::run_unattended(config, win::service::stop_requested()));
             Ok(())
         }
         Cmd::Ui => {
@@ -509,6 +512,7 @@ mod tests {
         // SAFETY: valid string and out pointer; the array is leaked, which a test can afford.
         let argv = unsafe { CommandLineToArgvW(&line, &mut n) };
         let parsed: Vec<String> = (0..n as usize)
+            // SAFETY: `argv` holds `n` valid strings.
             .map(|i| unsafe { (*argv.add(i)).to_string().unwrap() })
             .collect();
         assert_eq!(parsed, args);

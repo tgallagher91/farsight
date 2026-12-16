@@ -460,12 +460,21 @@ async fn relay_pair(
     let (mut vs, mut vr) = viewer.split();
     let (mut a_s, mut ar) = agent.split();
     let side = |r: Result<u16, u16>, src, dst| r.map_or_else(|c| (c, dst), |c| (c, src));
+    // A side that can no longer be written to has gone, but what it sent before going may
+    // still be on its way the other way, such as the agent's goodbye after the person at
+    // the machine pressed Disconnect. That direction gets CLOSE_TIMEOUT to finish first.
+    let settle = |r: Result<u16, u16>| async move {
+        if r.is_err() {
+            tokio::time::sleep(CLOSE_TIMEOUT).await;
+        }
+        r
+    };
     let (code, by) = tokio::select! {
         // A viewer that leaves says goodbye and closes at once, and the agent closes in
         // reply; when both closes are waiting, the viewer's came first.
         biased;
-        c = forward(&mut vr, &mut a_s) => side(c, "viewer", "machine"),
-        c = forward(&mut ar, &mut vs) => side(c, "machine", "viewer"),
+        c = async { settle(forward(&mut vr, &mut a_s).await).await } => side(c, "viewer", "machine"),
+        c = async { settle(forward(&mut ar, &mut vs).await).await } => side(c, "machine", "viewer"),
         c = &mut killed => (c.unwrap_or(close::ENDED), "server"),
         _ = shutdown(&mut down) => (close::ENDED, "server"),
     };

@@ -15,7 +15,7 @@ mod pace;
 use crate::net::Ws;
 use crate::platform::{self, Answer, CodeState, FromUi, ToUi, UiLink};
 use crate::vp9;
-use attempts::{CodeLimit, KeyLimit};
+use attempts::{CodeLimit, KeyLimit, LogLimit};
 use farsight_proto::msg::{
     AgentToViewer, CODEC_VP9, FileChunk, Monitor, Notice, Payload, Scope, Video, ViewerToAgent,
 };
@@ -76,8 +76,8 @@ pub struct Agent {
     /// Signalled after each handshake and new code, for the assist code display.
     pub changed: Notify,
     pending: Arc<Semaphore>,
-    /// Stops the running session.
-    current: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    /// Stops the running session, saying why.
+    current: std::sync::Mutex<Option<oneshot::Sender<End>>>,
     /// Held by the running session until it has fully ended.
     slot: Mutex<()>,
     /// Assist: the UI, and where its messages for the running session go.
@@ -149,10 +149,11 @@ impl Agent {
         }
     }
 
-    /// Ends the running session and waits until it has ended.
+    /// Ends the running session and waits until it has ended, which includes letting go
+    /// of the keys and buttons it held.
     pub async fn end(&self) {
         if let Some(old) = self.current.lock().unwrap().take() {
-            let _ = old.send(());
+            let _ = old.send(STOPPED);
         }
         drop(self.slot.lock().await);
     }
@@ -195,7 +196,7 @@ pub async fn run(
     // Authenticated: this viewer replaces the running session, once that has ended.
     let (cancel_tx, mut cancel) = oneshot::channel();
     if let Some(old) = agent.current.lock().unwrap().replace(cancel_tx) {
-        let _ = old.send(());
+        let _ = old.send(REPLACED);
     }
     let _slot = agent.slot.lock().await;
     let (sink, stream) = ws.split();
@@ -205,8 +206,22 @@ pub async fn run(
     let _ = tokio::time::timeout(PEER_WAIT, link.close(code, reason)).await;
 }
 
+/// For viewers that never became a session, which the server can send without end.
+pub fn log_limited(text: &str) {
+    static LIMIT: std::sync::Mutex<LogLimit> = std::sync::Mutex::new(LogLimit::new());
+    let allowed = LIMIT.lock().unwrap().allow(Instant::now());
+    if let Some(left_out) = allowed {
+        if left_out > 0 {
+            platform::log_event(&format!(
+                "{left_out} similar events in the last minute were not logged"
+            ));
+        }
+        platform::log_event(text);
+    }
+}
+
 async fn refuse(mut ws: Ws, reason: &str) {
-    platform::log_event(&format!("refused a viewer: {reason}"));
+    log_limited(&format!("refused a viewer: {reason}"));
     let _ = ws
         .close(Some(CloseFrame {
             code: close::NOT_ALLOWED.into(),
@@ -329,6 +344,7 @@ const VIEWER_LEFT: End = (close::ENDED, "viewer left");
 const BAD_MESSAGE: End = (close::ENDED, "bad message");
 const BAD_RECORD: End = (close::ENDED, "a record did not decrypt");
 const REPLACED: End = (close::REPLACED, "replaced by another viewer");
+const STOPPED: End = (close::ENDED, "the agent stopped");
 
 async fn recv_opt<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
     match rx {
@@ -342,7 +358,7 @@ async fn serve(
     link: &mut Link,
     reader: &mut Reader,
     operator: &str,
-    cancel: &mut oneshot::Receiver<()>,
+    cancel: &mut oneshot::Receiver<End>,
 ) -> End {
     let hello = match tokio::time::timeout(HELLO_TIMEOUT, reader.next()).await {
         Ok(Ok(hello)) => hello,
@@ -415,7 +431,7 @@ async fn consent(
     reader: &mut Reader,
     ui: &mut UiLink,
     operator: &str,
-    cancel: &mut oneshot::Receiver<()>,
+    cancel: &mut oneshot::Receiver<End>,
 ) -> Result<Scope, End> {
     const UI_ENDED: End = (close::ENDED, "the machine's UI ended");
     if link.send_json(AgentToViewer::Waiting {}).await.is_err() {
@@ -430,7 +446,7 @@ async fn consent(
     let answer = loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => break Ok(Answer::Decline),
-            _ = &mut *cancel => break Err(REPLACED),
+            why = &mut *cancel => break Err(why.unwrap_or(REPLACED)),
             m = ui.rx.recv() => match m {
                 Some(FromUi::Answer(a)) => break Ok(a),
                 Some(FromUi::Disconnect) => break Ok(Answer::Decline),
@@ -513,7 +529,7 @@ async fn live(
     scope: Scope,
     ui_tx: &Option<mpsc::Sender<ToUi>>,
     ui_rx: &mut Option<mpsc::Receiver<FromUi>>,
-    cancel: &mut oneshot::Receiver<()>,
+    cancel: &mut oneshot::Receiver<End>,
 ) -> (End, mpsc::Receiver<Vec<u8>>) {
     let (ctl_tx, mut ctl_rx) = mpsc::channel(64);
     let (vid_tx, vid_rx) = mpsc::channel(4);
@@ -552,7 +568,7 @@ async fn live(
     let main = async {
         loop {
             let step = tokio::select! {
-                _ = &mut *cancel => return REPLACED,
+                why = &mut *cancel => return why.unwrap_or(REPLACED),
                 r = reader.next() => match r {
                     Ok(plain) => st.viewer(&plain),
                     Err(end) => return end,
