@@ -590,7 +590,9 @@ async fn stopping_the_agent_releases_input_and_ends_the_session() {
         env.input(),
         [shift(true), left(true), shift(false), left(false)]
     );
-    let (_, code) = v.until_closed().await;
+    // No bye, so the viewer reconnects as after a lost link.
+    let (seen, code) = v.until_closed().await;
+    assert!(!seen.contains(&AgentToViewer::Bye {}), "{seen:?}");
     assert_eq!(code, Some(close::ENDED));
 }
 

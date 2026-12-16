@@ -202,8 +202,8 @@ pub async fn run(
     let (sink, stream) = ws.split();
     let mut link = Link { sink, sealer };
     let mut reader = Reader { stream, opener };
-    let (code, reason) = serve(&agent, &mut link, &mut reader, &operator, &mut cancel).await;
-    let _ = tokio::time::timeout(PEER_WAIT, link.close(code, reason)).await;
+    let end = serve(&agent, &mut link, &mut reader, &operator, &mut cancel).await;
+    let _ = tokio::time::timeout(PEER_WAIT, link.close(end)).await;
 }
 
 /// For viewers that never became a session, which the server can send without end.
@@ -305,8 +305,14 @@ impl Link {
         self.send(&Payload::Json(m).encode()).await
     }
 
-    async fn close(mut self, code: u16, reason: &str) {
-        let bye = self.send_json(AgentToViewer::Bye {}).await;
+    /// Says `bye`, which tells the viewer not to come back, except when the agent stops:
+    /// it is restarting or being updated, and the viewer reconnects as after a lost link.
+    async fn close(mut self, (code, reason): End) {
+        let bye = if (code, reason) == STOPPED {
+            Ok(())
+        } else {
+            self.send_json(AgentToViewer::Bye {}).await
+        };
         if bye.is_ok() {
             let frame = CloseFrame {
                 code: code.into(),

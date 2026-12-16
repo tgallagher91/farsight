@@ -553,16 +553,18 @@ async function test(measure) {
       console.log(JSON.stringify(banner));
       assert.ok(banner[0].topmost, "the banner is topmost");
       assert.ok(banner[0].children.some((c) => c.text.includes(OPERATOR)), "the banner names the operator");
-      // The banner's face is COLOR_BTNFACE. Inside its border, above the text.
-      const [bl, bt, br] = banner[0].rect;
+      // The banner's face is COLOR_BTNFACE: six points inside its border, clear of the
+      // text and the button.
+      const [bl, bt, br, bb] = banner[0].rect;
       const face = testwin("syscolor", "15").split(",").map(Number);
-      let inBanner;
-      const isFace = () => face.every((c, k) => Math.abs(c - inBanner[k]) <= 24);
+      const points = [bl + 5, (bl + br) >> 1, br - 5].flatMap((x) => [[x, bt + 3], [x, bb - 4]]);
+      let inBanner = [];
+      const isFace = () => inBanner.every((p) => face.every((c, k) => Math.abs(c - p[k]) <= 24));
       await until(async () => {
-        [inBanner] = await pixels(page, [[(bl + br) >> 1, bt + 3]]);
+        inBanner = await pixels(page, points);
         return isFace();
-      }, "the picture to show the banner over the test window", 5000).catch(() => {});
-      assert.ok(isFace(), `the picture shows ${inBanner} where the banner is, not its face colour ${face}`);
+      }, "the picture to show the banner over the test window", 10000).catch(() => {});
+      assert.ok(isFace(), `the picture shows ${JSON.stringify(inBanner)} at ${JSON.stringify(points)} where the banner is, not its face colour ${face}`);
       const button = banner[0].children.find((c) => c.id === 202);
       assert.equal(button.text, "Disconnect");
       // Clicked once with the local mouse, as the person at the machine would.
@@ -715,14 +717,23 @@ async function test(measure) {
       await sleep(700);
       click(await until(dialog, "the consent dialog"), 401);
       await v.live();
-      const held = w.log().length;
-      await page.mouse.click(...(await at(page, 300, 300)));
-      await page.keyboard.down("ShiftLeft");
-      const shift = (up) => w.log().slice(held).some((m) => m.t === "key" && m.sc === 0x2a && m.up === up);
+      // The foreground window is the ordinary user's, as it would be: input from the
+      // assist agent, which runs at medium integrity, reaches no higher window (UIPI).
+      w.kill();
+      const pub = "C:\\Users\\Public\\farsight-test";
+      copyFileSync(TESTWIN, join(pub, "testwin.exe"));
+      const userLog = join(pub, `held-${randomBytes(4).toString("hex")}.jsonl`);
+      ps(`$c = [pscredential]::new('${user}', (ConvertTo-SecureString '${pass}' -AsPlainText -Force)); Start-Process '${join(pub, "testwin.exe")}' -Credential $c -ArgumentList 'window','${userLog}'`);
+      const userWin = () => (existsSync(userLog) ? readFileSync(userLog, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse) : []);
+      await until(() => userWin().some((m) => m.t === "ready"), "the ordinary user's test window");
+      await sleep(500);
+      const shift = (up) => userWin().some((m) => m.t === "key" && m.sc === 0x2a && m.up === up);
       // The unattended agent, which can reach the secure desktop, answers the prompt.
       const page2 = await ctx.newPage();
       const v2 = viewer(page2);
       try {
+        await page.focus("#v-keyboard");
+        await page.keyboard.down("ShiftLeft");
         await until(() => shift(false), "Shift held through the assist agent", 5000);
         await page2.goto(origin);
         await v2.connect(id, key);
@@ -730,12 +741,14 @@ async function test(measure) {
         requestElevation();
         await until(() => desktop() !== "Default", "the UAC prompt", 20000);
         await v.disconnect();
+        const ended = Date.now();
         await sleep(1500);
         assert.ok(!shift(true), "Shift let go while the prompt was up");
         await page2.keyboard.press("Escape");
         await until(() => desktop() === "Default", "the desktop after the prompt", 10000);
+        const back = Date.now() - ended;
         const letGo = await until(() => shift(true), "", 6000).then(() => true, () => false);
-        console.log(`Shift held through a UAC prompt in assist mode: ${letGo ? "let go after the prompt closed" : "still down"}`);
+        console.log(`Shift held through a UAC prompt in assist mode: the prompt closed ${back} ms after the session ended; Shift ${letGo ? `let go ${Date.now() - ended} ms after` : "still down"}`);
         assert.ok(letGo, "the assist agent left Shift down after a UAC prompt");
         await v2.disconnect();
       } finally {
@@ -743,6 +756,8 @@ async function test(measure) {
         await page.keyboard.up("ShiftLeft");
         testwin("release");
         await page2.close();
+        const ready = userWin().find((m) => m.t === "ready");
+        if (ready) ps(`Stop-Process -Id ${ready.pid} -Force -ErrorAction SilentlyContinue`);
       }
 
       // Closing the window ends the session and the process.
@@ -1101,6 +1116,14 @@ async function test(measure) {
       console.log(`installed farsight.exe: ${same === null ? "none" : same ? "the real one" : "a different program"}; the other program ${ran ? `ran as a service: ${ran}` : "did not run"}`);
       assert.notEqual(same, false, "install copied a program other than the one that was running");
       assert.equal(ran, null, "the service ran the other program");
+      // From a network path. Only reported: nothing here depends on it.
+      run(EXE, ["uninstall"]);
+      const share = "C:\\Users\\Public\\farsight-share";
+      mkdirSync(share, { recursive: true });
+      copyFileSync(EXE, join(share, "farsight.exe"));
+      const unc = "\\\\localhost\\C$\\Users\\Public\\farsight-share\\farsight.exe";
+      const viaShare = start("install from a network path", unc, ["install", "--server", front, "--token", await enrolToken(page3, front)]);
+      console.log(`install from ${unc}: exit ${await viaShare.exited}: ${viaShare.out.trim()}`);
     } finally {
       run(EXE, ["uninstall"]);
       rmSync(marker, { force: true });
@@ -1108,15 +1131,6 @@ async function test(measure) {
       proxy.close();
       await page3.close();
     }
-    // From a network path. Only reported: this test does not depend on it.
-    const share = "C:\\Users\\Public\\farsight-share";
-    mkdirSync(share, { recursive: true });
-    copyFileSync(EXE, join(share, "farsight.exe"));
-    await page.goto(origin);
-    const unc = "\\\\localhost\\C$\\Users\\Public\\farsight-share\\farsight.exe";
-    const viaShare = start("install from a network path", unc, ["install", "--server", origin, "--token", await enrolToken(page, origin)]);
-    console.log(`install from ${unc}: exit ${await viaShare.exited}: ${viaShare.out.trim()}`);
-    run(EXE, ["uninstall"]);
   });
 
   assert.deepEqual(errors, [], "errors on the page");
