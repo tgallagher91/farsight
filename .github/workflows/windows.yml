@@ -3,7 +3,7 @@ name: windows
 on:
   pull_request:
   push:
-    branches: [main, windows-tests] # windows-tests: only until its pull request is open
+    branches: [main]
 
 permissions:
   contents: read
