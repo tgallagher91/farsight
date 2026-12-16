@@ -2,8 +2,9 @@
 # System32 one. Four commands load what the agent needs: --version, a screen capture, an
 # install that starts a TLS handshake with a listener that never answers it, and assist
 # mode as a downloaded exe starts, which waits in its window for a server address. For
-# each DLL they load from System32 that is not listed as a KnownDLL, the test plants a
-# DLL of that name, with none of the expected exports, beside the exe. If the loader
+# each DLL that either build loads from System32 and that is not listed as a KnownDLL,
+# and for each delay loaded one, the test plants a DLL of that name, with none of the
+# expected exports, beside the exe. If the loader
 # took it, the command could not run as it does without it. The agent built without
 # its hardening (dist\unhardened) must fail this, or the test proves nothing.
 $ErrorActionPreference = 'Stop'
@@ -73,33 +74,42 @@ $known = $(
     $k = Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs'
     $k.GetValueNames() | ForEach-Object { $k.GetValue($_).ToLower() }
 )
-$results = @{}
+$base = @{}
+$loaded = @()
 foreach ($kind in 'fixed', 'unfixed') {
-    $exe = $exes[$kind]
-    $base = @{}
-    $loaded = @()
+    $base[$kind] = @{}
     foreach ($c in $commands.Keys) {
-        $base[$c] = Run $exe $commands[$c] -modules
-        $loaded += $base[$c].Loaded
-        "$kind, $c, nothing planted: exit $($base[$c].Code): $($base[$c].Out -replace '\s+', ' ')"
+        $r = Run $exes[$kind] $commands[$c] -modules
+        $base[$kind][$c] = $r
+        $loaded += $r.Loaded
+        "$kind, $c, nothing planted: exit $($r.Code): $($r.Out -replace '\s+', ' ')"
     }
-    if ($base.version.Code -ne 0 -or $base.capture.Out -notmatch 'frames [1-9]' -or $base.tls.Code -ne 1 -or $base.assist.Code -ne 'running') {
+    $b = $base[$kind]
+    if ($b.version.Code -ne 0 -or $b.capture.Out -notmatch 'frames [1-9]' -or $b.tls.Code -ne 1 -or $b.assist.Code -ne 'running') {
         throw "$kind farsight.exe does not run as expected with nothing planted"
     }
-    $names = $loaded | Sort-Object -Unique | Where-Object { $_ -notin $known }
-    "$kind farsight.exe loads $($names.Count) DLLs from System32 that are not listed as KnownDLLs: $($names -join ' ')"
-    # A real x64 DLL that the agent does not load, so its exports match nothing it needs.
-    $bait = @('wer.dll', 'cabinet.dll', 'resutils.dll') | Where-Object { $_ -notin $loaded -and (Test-Path "$sys\$_") } | Select-Object -First 1
+}
+# Every name either build loaded, and every delay loaded one, whether or not these
+# commands reached it.
+$delayed = [regex]::Matches((Get-Content -Raw "$root\crates\agent\build.rs"), '\(\s*"(\w+)",\s*&\[') | ForEach-Object { "$($_.Groups[1].Value).dll" }
+if ($delayed.Count -lt 5) { throw "found only $($delayed.Count) delay loaded DLLs in build.rs" }
+$names = @($loaded) + @($delayed) | Sort-Object -Unique | Where-Object { $_ -notin $known }
+"Planting $($names.Count) names that are not KnownDLLs: $($names -join ' ')"
+# A real x64 DLL that the agent does not load, so its exports match nothing it needs.
+$bait = @('wer.dll', 'cabinet.dll', 'resutils.dll') | Where-Object { $_ -notin $loaded -and (Test-Path "$sys\$_") } | Select-Object -First 1
+$results = @{}
+foreach ($kind in 'fixed', 'unfixed') {
     $results[$kind] = @()
     foreach ($name in $names) {
         $dir = Join-Path $work "$kind-$name"
         New-Item -ItemType Directory $dir | Out-Null
-        Copy-Item $exe "$dir\farsight.exe"
+        Copy-Item $exes[$kind] "$dir\farsight.exe"
         Copy-Item "$sys\$bait" "$dir\$name"
         foreach ($c in $commands.Keys) {
             $r = Run "$dir\farsight.exe" $commands[$c]
+            $b = $base[$kind][$c]
             # Capture timings vary; the other commands must say exactly what they said before.
-            $same = $r.Code -eq $base[$c].Code -and ($c -eq 'capture' -or $r.Out -eq $base[$c].Out)
+            $same = $r.Code -eq $b.Code -and ($c -eq 'capture' -or $r.Out -eq $b.Out)
             if (-not $same) { $results[$kind] += '{0} in {1} (exit {2})' -f $name, $c, $r.Code }
         }
         Remove-Item -Recurse -Force $dir

@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import net from "node:net";
 import { join } from "node:path";
@@ -27,6 +27,12 @@ const children = new Set();
 const started = [];
 const skipped = [];
 process.on("exit", () => children.forEach((c) => c.kill()));
+// Access keys stay out of the log, even throwaway ones.
+const mask = (x) => (x instanceof Error ? mask(String(x.stack)) : typeof x === "string" ? x.replace(/(Access key:\s+)\S+/g, "$1(hidden)") : x);
+for (const f of ["log", "error"]) {
+  const print = console[f];
+  console[f] = (...a) => print(...a.map(mask));
+}
 
 function step(text) {
   console.log(`\n== ${text}`);
@@ -268,6 +274,15 @@ async function test(measure) {
   const browser = await chromium.launch({ channel: "msedge" });
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 1000 }, ignoreHTTPSErrors: true });
   const page = await ctx.newPage();
+  // Counts the frames the viewer draws, for the lock screen's diagnosis.
+  await page.addInitScript(() => {
+    window.framesSeen = 0;
+    const draw = CanvasRenderingContext2D.prototype.drawImage;
+    CanvasRenderingContext2D.prototype.drawImage = function (...args) {
+      if (this.canvas.id === "v-canvas") window.framesSeen++;
+      return draw.apply(this, args);
+    };
+  });
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   const v = viewer(page);
@@ -321,18 +336,31 @@ async function test(measure) {
     console.log(`config.json:\n${acl}`);
     assert.deepEqual(acl.split(/\r?\n/).sort(), ["BUILTIN\\Administrators FullControl Allow False", "NT AUTHORITY\\SYSTEM FullControl Allow False", "protected True"].sort());
     console.log(`folder:\n${ps(`(Get-Acl '${INSTALLED}').Access | ForEach-Object { '{0} {1} {2}' -f $_.IdentityReference, $_.FileSystemRights, $_.AccessControlType }`)}`);
+    // The job objects are unnamed, so a process handle is the only way to them.
+    const [hostPid, servicePid] = [await until(() => rolePid("host"), "the host"), rolePid("service")];
     const asOrdinary = asUser(
       user,
       pass,
       `whoami /groups | Select-String 'Mandatory Label' | ForEach-Object { ($_.Line -split '\\s{2,}')[0] }
        try { Get-Content '${cfg}' -ErrorAction Stop | Out-Null; 'read config.json' } catch { 'cannot read config.json' }
        try { Set-Content '${join(INSTALLED, "planted.dll")}' 'x' -ErrorAction Stop; 'wrote a file in the folder' } catch { 'cannot write in the folder' }
-       try { Set-Content '${join(INSTALLED, "farsight.exe")}' 'x' -ErrorAction Stop; 'replaced farsight.exe' } catch { 'cannot replace farsight.exe' }`,
+       try { Set-Content '${join(INSTALLED, "farsight.exe")}' 'x' -ErrorAction Stop; 'replaced farsight.exe' } catch { 'cannot replace farsight.exe' }
+       function why($x) { $e = $x.Exception; while ($e.InnerException) { $e = $e.InnerException }; '{0}: {1}' -f $e.GetType().Name, $e.Message }
+       try { [Threading.EventWaitHandle]::OpenExisting('Global\\FarsightCad') | Out-Null; 'opened Global\\FarsightCad' } catch { "cannot open Global\\FarsightCad: $(why $_)" }
+       foreach ($r in @(@('host', ${hostPid}), @('service', ${servicePid}))) {
+         $p = Get-Process -Id $r[1]
+         try { [void]$p.Handle; "opened the $($r[0]) process" } catch { "cannot open the $($r[0]) process: $(why $_)" } }
+       $p = Start-Process '${join(INSTALLED, "farsight.exe")}' -ArgumentList host -PassThru; [void]$p.Handle
+       if ($p.WaitForExit(15000)) { "farsight.exe host as this user exited with $($p.ExitCode)" } else { $p.Kill(); 'farsight.exe host as this user kept running' }`,
     );
     console.log(`as an ordinary user:\n${asOrdinary}`);
     assert.match(asOrdinary, /cannot read config\.json/);
     assert.match(asOrdinary, /cannot write in the folder/);
     assert.match(asOrdinary, /cannot replace farsight\.exe/);
+    assert.match(asOrdinary, /cannot open Global\\FarsightCad: UnauthorizedAccessException/);
+    assert.match(asOrdinary, /cannot open the host process: Win32Exception: Access is denied/);
+    assert.match(asOrdinary, /cannot open the service process: Win32Exception: Access is denied/);
+    assert.match(asOrdinary, /farsight\.exe host as this user exited with 1/);
 
     // Again from cmd, with no token: keeps the identity and key.
     const bat = join(tmp, "update.bat");
@@ -489,25 +517,26 @@ async function test(measure) {
       console.log(JSON.stringify(banner));
       assert.ok(banner[0].topmost, "the banner is topmost");
       assert.ok(banner[0].children.some((c) => c.text.includes(OPERATOR)), "the banner names the operator");
+      // The banner's face is COLOR_BTNFACE. Inside its border, above the text.
       const [bl, bt, br] = banner[0].rect;
+      const face = testwin("syscolor", "15").split(",").map(Number);
       let inBanner;
-      const quadrant = () => (inBanner[0] > 200 && inBanner[1] < 60) || (inBanner[1] > 200 && inBanner[0] < 60);
+      const isFace = () => face.every((c, k) => Math.abs(c - inBanner[k]) <= 24);
       await until(async () => {
-        [inBanner] = await pixels(page, [[(bl + br) >> 1, bt + 2]]);
-        return !quadrant();
+        [inBanner] = await pixels(page, [[(bl + br) >> 1, bt + 3]]);
+        return isFace();
       }, "the picture to show the banner over the test window", 5000).catch(() => {});
-      assert.ok(!quadrant(), "the picture shows the banner over the test window");
+      assert.ok(isFace(), `the picture shows ${inBanner} where the banner is, not its face colour ${face}`);
       const button = banner[0].children.find((c) => c.id === 202);
       assert.equal(button.text, "Disconnect");
-      // Clicked with the local mouse, as the person at the machine would.
-      let clicks = 0;
-      await until(async () => {
-        testwin("click", String((button.rect[0] + button.rect[2]) >> 1), String((button.rect[1] + button.rect[3]) >> 1));
-        clicks++;
-        return v.stateIs("ended", 5000).then(() => true, () => clicks >= 3);
-      }, "the session to end from the banner", 30000);
-      console.log(`Disconnect on the banner ended the session after ${clicks} click(s)`);
-      await v.stateIs("ended", 1000);
+      // Clicked once with the local mouse, as the person at the machine would.
+      const [x, y] = [(button.rect[0] + button.rect[2]) >> 1, (button.rect[1] + button.rect[3]) >> 1];
+      const hit = testwin("hit", String(x), String(y));
+      console.log(`the click at ${x},${y} lands on: ${hit}`);
+      testwin("click", String(x), String(y));
+      await v.stateIs("ended", 5000).catch(() => {
+        throw new Error(`one click on Disconnect did not end the session; it landed on ${hit}; now there: ${testwin("hit", String(x), String(y))}; banner now ${JSON.stringify(find("FarsightBanner"))}`);
+      });
       await until(() => find("FarsightBanner").every((b) => !b.visible), "the banner to go");
 
       await v.connect(id, key);
@@ -660,6 +689,38 @@ async function test(measure) {
 
   if (measure) await part("13. Measurements", () => measureAll(page, v, id, key));
 
+  await part("10. Keys and a button held when the service stops", async () => {
+    const w = await window("held");
+    try {
+      await v.connect(id, key);
+      await v.live();
+      const n = w.log().length;
+      const since = () => w.log().slice(n);
+      await page.mouse.move(...(await at(page, 300, 300)));
+      await page.keyboard.down("ShiftLeft");
+      await page.mouse.down();
+      const shift = (up) => since().some((m) => m.t === "key" && m.sc === 0x2a && m.up === up);
+      const button = (what) => since().some((m) => m.t === "mouse" && m.what === what);
+      await until(() => shift(false) && button("down 0"), "Shift and the left button held", 5000);
+      // As install (an update) and uninstall do, through the service manager.
+      const t = Date.now();
+      run("sc.exe", ["stop", "Farsight"]);
+      await until(() => !services().trim(), "the service to stop", 30000);
+      console.log(`stopped in ${Date.now() - t} ms`);
+      await sleep(500);
+      console.log(`after the stop: Shift ${shift(true) ? "let go" : "still down"}, left button ${button("up 0") ? "let go" : "still down"}`);
+      assert.ok(shift(true) && button("up 0"), "the agent left Shift or the left button down when the service stopped");
+    } finally {
+      // Let go here too, so a failure above leaves nothing down for the parts after it.
+      testwin("release");
+      await page.mouse.up().catch(() => {});
+      await page.keyboard.up("ShiftLeft").catch(() => {});
+      w.kill();
+      run("sc.exe", ["start", "Farsight"]);
+      await until(() => rolePid("host"), "the host after start", 30000);
+    }
+  });
+
   // Part 9 in three, with the lock screen last: if it stays locked, nothing else can show.
   const secure = (name, fn) =>
     part(name, async () => {
@@ -738,19 +799,33 @@ async function test(measure) {
         return same;
       }, "the picture to settle", 20000);
     };
+    // What the viewer and the agent see. The colour is printed only when the picture is one colour.
+    const diagnose = async (label) => {
+      const f0 = await page.evaluate(() => window.framesSeen);
+      await sleep(3000);
+      const f1 = await page.evaluate(() => window.framesSeen);
+      const n = await colours(page);
+      const rgb = n === 1 ? ` (${(await pixels(page, [[512, 384]]))[0].join(",")})` : "";
+      const notice = await page.evaluate(() => (document.getElementById("v-notice").hidden ? "none" : document.getElementById("v-notice-text").textContent));
+      console.log(`${label}: ${n} colours${rgb}, ${f1 - f0} frames drawn in 3 s, viewer notice: ${notice}, input desktop: ${desktop()}, viewer ${await v.state()}`);
+    };
     run("rundll32.exe", ["user32.dll,LockWorkStation"]);
     await until(() => desktop() !== "Default", "the lock screen", 10000);
     await until(async () => !(await quadrantsShown(page)), "the picture of the lock screen", 10000);
     await settled();
     const locked = await colours(page);
+    await diagnose("locked");
     await page.click("#v-keys");
     await page.click("#v-keys-menu [data-keys=cad]");
     await sleep(1000);
     await settled();
     const afterCad = await colours(page);
+    await diagnose("after Ctrl+Alt+Del at the lock screen");
     await typeKeys(page, pw);
     await page.keyboard.press("Enter");
     const unlocked = await until(() => desktop() === "Default", "", 20000).then(() => true, () => false);
+    await diagnose("after typing the password");
+    console.log(`agent events since the lock:\n${ps(`Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Farsight'; StartTime=[datetime]'${since}'} -ErrorAction SilentlyContinue | Sort-Object TimeCreated | ForEach-Object { '{0} {1}' -f $_.TimeCreated.ToString('HH:mm:ss.fff'), $_.Message }`) || "none"}`);
     const logons = run("powershell.exe", [
       "-NoProfile",
       "-Command",
@@ -793,13 +868,23 @@ async function test(measure) {
 
     // Switch the console to another session and back.
     const before = ps("(Get-Process -Id $PID).SessionId");
+    const discon = ps("(Get-Date).ToString('o')");
     console.log(`tsdiscon: ${JSON.stringify(run("tsdiscon.exe", []))}`);
     await sleep(5000);
     console.log(run("qwinsta.exe", []).out);
     const hostSession = () => ps(`(Get-Process -Id ${rolePid("host") ?? 0} -ErrorAction SilentlyContinue).SessionId`);
     console.log(`after tsdiscon: host in session ${hostSession()}, job in session ${before}`);
+    // The new console session shows the logon screen with nobody logged on: served, with
+    // no ui process, so without clipboard and files.
+    const served = await v.live().then(() => true, () => false);
+    const started = ps(`Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Farsight'; StartTime=[datetime]'${discon}'} -ErrorAction SilentlyContinue | Where-Object Message -like 'session started*' | ForEach-Object { $_.Message }`);
+    const uiThere = rolePid("ui");
+    console.log(`at the logon screen with nobody logged on: ${started || "no session started"}; ui process: ${uiThere ?? "none"}`);
     ps(`schtasks /create /tn FarsightTscon /tr "tscon ${before} /dest:console" /sc once /st 00:00 /ru SYSTEM /f | Out-Null; schtasks /run /tn FarsightTscon | Out-Null`);
     await until(() => hostSession() === before, "the host back in the job's session", 30000);
+    assert.ok(served, "no session at the logon screen with nobody logged on");
+    assert.match(started, /session started: operator "Test Operator", control true, clipboard false, files false/);
+    assert.equal(uiThere, null, "a ui process runs with nobody logged on");
     await v.live();
     await checkQuadrants(page, "after switching back").catch(() => {});
     await v.disconnect();
@@ -875,6 +960,91 @@ async function test(measure) {
       s2.kill();
       await page2.close();
     }
+  });
+
+  await part("12. Install from a folder an ordinary user can write", async () => {
+    if (existsSync(INSTALLED)) run(EXE, ["uninstall"]);
+    // In place of farsight.exe: a program that writes down who started it.
+    const marker = "C:\\ProgramData\\farsight-planted.txt";
+    rmSync(marker, { force: true });
+    writeFileSync(
+      join(tmp, "planted.cs"),
+      `class P { static void Main() { System.IO.File.WriteAllText(@"${marker}", System.Security.Principal.WindowsIdentity.GetCurrent().Name + " ran " + System.Environment.CommandLine); } }`,
+    );
+    execFileSync(csc, ["/nologo", "/target:exe", `/out:${join(tmp, "planted.exe")}`, join(tmp, "planted.cs")], { stdio: "inherit" });
+    // As in the user's own Downloads: they own everything in the folder.
+    const dir = "C:\\Users\\Public\\farsight-race";
+    mkdirSync(dir, { recursive: true });
+    ps(`icacls '${dir}' /grant '${user}:(OI)(CI)F' | Out-Null`);
+    copyFileSync(EXE, join(dir, "farsight.exe"));
+    copyFileSync(join(tmp, "planted.exe"), join(dir, "planted.exe"));
+
+    // A server behind a proxy that holds back the answer to the enrolment while the user
+    // swaps the file, so the install's slow steps are as slow as they can be.
+    let armed = false;
+    let installer = null;
+    let swapped = "";
+    const proxy = net.createServer((c) => {
+      const up = net.connect(inner, "127.0.0.1");
+      c.pipe(up);
+      up.on("data", (d) => {
+        if (armed && d.includes("welcome")) {
+          armed = false;
+          swapped = asUser(
+            user,
+            pass,
+            `try { Rename-Item '${dir}\\farsight.exe' farsight-real.exe -ErrorAction Stop; 'renamed the running farsight.exe' } catch { "could not rename the running farsight.exe: $($_.Exception.Message)" }
+             try { Copy-Item '${dir}\\planted.exe' '${dir}\\farsight.exe' -ErrorAction Stop; 'put another program in its place' } catch { "could not put another program in its place: $($_.Exception.Message)" }`,
+          );
+          swapped += `\nthe installer's image name is now: ${testwin("imagename", String(installer.pid))}`;
+        }
+        c.write(d);
+      });
+      c.on("error", () => up.destroy());
+      up.on("error", () => c.destroy());
+      up.on("end", () => c.end());
+    });
+    proxy.listen(0, "127.0.0.1");
+    await new Promise((r) => proxy.once("listening", r));
+    const front = `http://127.0.0.1:${proxy.address().port}`;
+    const inner = await freePort();
+    const raceData = join(tmp, "race-data");
+    mkdirSync(raceData);
+    const s3 = await server(inner, front, raceData);
+    const page3 = await ctx.newPage();
+    try {
+      await signIn(page3, front);
+      const token = await enrolToken(page3, front);
+      armed = true;
+      installer = start("install from the user's folder", join(dir, "farsight.exe"), ["install", "--server", front, "--token", token]);
+      const code = await installer.exited;
+      console.log(`what the ordinary user did while the enrolment waited:\n${swapped}`);
+      console.log(`install: exit ${code}: ${installer.out.trim()}`);
+      assert.ok(swapped, "the install never reached the enrolment answer");
+      await sleep(2000);
+      const sha = (f) => createHash("sha256").update(readFileSync(f)).digest("hex");
+      const installed = join(INSTALLED, "farsight.exe");
+      const same = existsSync(installed) ? sha(installed) === sha(EXE) : null;
+      const ran = existsSync(marker) ? readFileSync(marker, "utf8") : null;
+      console.log(`installed farsight.exe: ${same === null ? "none" : same ? "the real one" : "a different program"}; the other program ${ran ? `ran as a service: ${ran}` : "did not run"}`);
+      assert.notEqual(same, false, "install copied a program other than the one that was running");
+      assert.equal(ran, null, "the service ran the other program");
+    } finally {
+      run(EXE, ["uninstall"]);
+      rmSync(marker, { force: true });
+      s3.kill();
+      proxy.close();
+      await page3.close();
+    }
+    // From a network path. Only reported: this test does not depend on it.
+    const share = "C:\\Users\\Public\\farsight-share";
+    mkdirSync(share, { recursive: true });
+    copyFileSync(EXE, join(share, "farsight.exe"));
+    await page.goto(origin);
+    const unc = "\\\\localhost\\C$\\Users\\Public\\farsight-share\\farsight.exe";
+    const viaShare = start("install from a network path", unc, ["install", "--server", origin, "--token", await enrolToken(page, origin)]);
+    console.log(`install from ${unc}: exit ${await viaShare.exited}: ${viaShare.out.trim()}`);
+    run(EXE, ["uninstall"]);
   });
 
   assert.deepEqual(errors, [], "errors on the page");

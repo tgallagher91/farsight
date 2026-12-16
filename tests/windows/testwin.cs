@@ -9,6 +9,10 @@
 //   testwin send HWND MSG WP Sends a window message and prints the result.
 //   testwin readconsole FILE Writes the text of the console it runs in to FILE.
 //   testwin clipowner        Prints the process that has the clipboard open, if any.
+//   testwin hit X Y          Prints the window at that point: class, id, text, process.
+//   testwin imagename PID    Prints the image path Windows reports for that process.
+//   testwin release          Lets go of left Shift and the left mouse button locally.
+//   testwin syscolor N       Prints GetSysColor(N) as R,G,B.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -43,6 +47,13 @@ static class TestWin {
     [DllImport("user32.dll")] static extern IntPtr GetOpenClipboardWindow();
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr wp, IntPtr lp);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateFile(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
+    [DllImport("user32.dll")] static extern uint GetSysColor(int i);
+    [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool QueryFullProcessImageName(IntPtr h, uint flags, StringBuilder s, ref uint n);
+    [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
     [DllImport("kernel32.dll")] static extern bool GetConsoleScreenBufferInfo(IntPtr h, out CSBI info);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool ReadConsoleOutputCharacter(IntPtr h, StringBuilder s, uint len, uint coord, out uint read);
     [StructLayout(LayoutKind.Sequential)] struct CSBI { public short w, h, cx, cy, attr, l, t, r, b, mx, my; }
@@ -77,7 +88,26 @@ static class TestWin {
                 Console.WriteLine(h == IntPtr.Zero ? "none" : pid + " " + Process.GetProcessById((int)pid).ProcessName);
                 return 0;
             }
-            default: Console.Error.WriteLine("usage: testwin window LOG [moving] | find CLASS | click X Y | desktop | send HWND MSG WP | readconsole FILE"); return 2;
+            case "hit": Console.WriteLine(Hit(int.Parse(a[1]), int.Parse(a[2]))); return 0;
+            case "imagename": {
+                // PROCESS_QUERY_LIMITED_INFORMATION
+                IntPtr p = OpenProcess(0x1000, false, uint.Parse(a[1]));
+                var s = new StringBuilder(1024);
+                uint n = (uint)s.Capacity;
+                Console.WriteLine(p != IntPtr.Zero && QueryFullProcessImageName(p, 0, s, ref n) ? s.ToString() : "error " + Marshal.GetLastWin32Error());
+                return 0;
+            }
+            case "release":
+                // Left Shift up (VK_LSHIFT, scan 0x2A, KEYEVENTF_KEYUP), left button up.
+                keybd_event(0xA0, 0x2A, 2, IntPtr.Zero);
+                mouse_event(4, 0, 0, 0, IntPtr.Zero);
+                return 0;
+            case "syscolor": {
+                uint c = GetSysColor(int.Parse(a[1]));
+                Console.WriteLine("{0},{1},{2}", c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff);
+                return 0;
+            }
+            default: Console.Error.WriteLine("usage: testwin window LOG [moving] | find CLASS | click X Y | desktop | send HWND MSG WP | readconsole FILE | clipowner | hit X Y | imagename PID | release | syscolor N"); return 2;
         }
     }
 
@@ -201,6 +231,20 @@ static class TestWin {
             return true;
         }, IntPtr.Zero);
         return "[" + string.Join(",", found) + "]";
+    }
+
+    static string Hit(int x, int y) {
+        IntPtr h = WindowFromPoint(new POINT { X = x, Y = y });
+        if (h == IntPtr.Zero) return "nothing";
+        IntPtr root = GetAncestor(h, 2);
+        var c = new StringBuilder(256);
+        var rc = new StringBuilder(256);
+        GetClassName(h, c, c.Capacity);
+        GetClassName(root, rc, rc.Capacity);
+        uint pid;
+        GetWindowThreadProcessId(h, out pid);
+        return string.Format("class {0} id {1} text \"{2}\" enabled {3} in {4} of pid {5} {6}", c, GetDlgCtrlID(h), Text(h),
+            IsWindowEnabled(h), rc, pid, Process.GetProcessById((int)pid).ProcessName);
     }
 
     static int Click(int x, int y) {
