@@ -353,7 +353,7 @@ pub async fn run_unattended(config: Config, stop: impl std::future::Future<Outpu
         () = serve => {}
         () = stop => {}
     }
-    agent.end().await;
+    agent.end(session::STOPPED).await;
 }
 
 /// Serves assist sessions until the UI goes away.
@@ -419,7 +419,7 @@ pub async fn run_assist(server: String, ui: UiLink) {
         () = serve => {}
         () = route => {}
     }
-    agent.end().await;
+    agent.end(session::ASSIST_CLOSED).await;
 }
 
 #[cfg(test)]

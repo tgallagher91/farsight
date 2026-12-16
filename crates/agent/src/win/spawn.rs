@@ -32,17 +32,20 @@ pub fn start_ui() -> Option<UiLink> {
         .map_err(|e| format!("ProcessIdToSessionId: {e}"))
         .and_then(|()| user_token(session))
         .and_then(|user| user.map(|u| launch_ui(&u)).transpose());
-    match link {
-        Ok(link) => link,
-        Err(e) => {
-            log_event(&format!(
-                "Farsight could not start its window for the logged-on user: {e}"
-            ));
-            let (tx, _) = channel(1);
-            let (_, rx) = channel(1);
-            Some(UiLink { tx, rx })
-        }
-    }
+    ui_or_closed(link.inspect_err(|e| {
+        log_event(&format!(
+            "Farsight could not start its window for the logged-on user: {e}"
+        ))
+    }))
+}
+
+/// Only `Ok(None)`, nobody logged on, serves without the UI. An error gives a closed link.
+fn ui_or_closed(link: Result<Option<UiLink>, String>) -> Option<UiLink> {
+    link.unwrap_or_else(|_| {
+        let (tx, _) = channel(1);
+        let (_, rx) = channel(1);
+        Some(UiLink { tx, rx })
+    })
 }
 
 fn launch_ui(user: &Owned) -> Result<UiLink, String> {
@@ -380,6 +383,17 @@ fn enable_privileges() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_error_starting_the_ui_ends_the_session() {
+        assert!(ui_or_closed(Ok(None)).is_none());
+        let mut link = ui_or_closed(Err("no".into())).expect("a link");
+        assert!(link.tx.is_closed());
+        assert!(matches!(
+            link.rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
 
     #[test]
     fn only_no_token_means_nobody_is_logged_on() {

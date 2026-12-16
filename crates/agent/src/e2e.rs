@@ -861,6 +861,27 @@ async fn assist_asks_first_and_ends_on_disconnect() {
             Some(close::NOT_ALLOWED)
         )
     );
+
+    // The person closes the assist window: the viewer is told the session ended.
+    let code = ui.new_code(Some(&next_code)).await;
+    let (_, secret) = keys::split_assist_code(&code).unwrap();
+    let ws = server.relay().await;
+    let mut v = Viewer::connect(ws, Mode::Assist, "0042", &secret)
+        .await
+        .unwrap();
+    assert_eq!(v.json().await, AgentToViewer::Waiting {});
+    ui.wait(|m| matches!(m, ToUi::Ask { .. }).then_some(()))
+        .await;
+    ui.tx.send(FromUi::Answer(Answer::ViewOnly)).await.unwrap();
+    assert!(matches!(v.json().await, AgentToViewer::Ready { .. }));
+    v.video().await;
+    // Only the UI's sending side goes, so the session can still write to the UI.
+    drop(ui.tx);
+    let (seen, close_code) = v.until_closed().await;
+    assert_eq!(
+        (seen, close_code),
+        (vec![AgentToViewer::Bye {}], Some(close::ENDED))
+    );
 }
 
 #[tokio::test]

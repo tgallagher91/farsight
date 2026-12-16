@@ -65,6 +65,15 @@ pub struct InstallArgs {
     pub no_cad: bool,
 }
 
+/// An argument that is not valid Unicode is an error, not a panic.
+fn parse_os(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Cmd, String> {
+    let args = args.map(|a| {
+        a.into_string()
+            .map_err(|a| format!("not valid Unicode: {}", a.to_string_lossy()))
+    });
+    parse(&args.collect::<Result<Vec<_>, _>>()?)
+}
+
 fn parse(args: &[String]) -> Result<Cmd, String> {
     let rest = args.get(1..).unwrap_or_default();
     let only = |cmd: Cmd| match rest {
@@ -219,11 +228,7 @@ fn runtime() -> tokio::runtime::Runtime {
 fn main() {
     #[cfg(windows)]
     win::harden_dll_search();
-    let args = std::env::args_os().skip(1).map(|a| {
-        a.into_string()
-            .map_err(|a| format!("not valid Unicode: {}", a.to_string_lossy()))
-    });
-    let cmd = match args.collect::<Result<Vec<_>, _>>().and_then(|a| parse(&a)) {
+    let cmd = match parse_os(std::env::args_os().skip(1)) {
         Ok(cmd) => cmd,
         Err(e) => {
             // Without a console the message would vanish, as it did from cmd and PowerShell.
@@ -452,6 +457,17 @@ mod tests {
         assert!(parse(&args("ui --assist")).is_err());
         assert!(parse(&args("bogus")).is_err());
         assert!(parse(&args("fake-agent --config")).is_err());
+    }
+
+    #[test]
+    fn an_argument_that_is_not_unicode_is_an_error() {
+        #[cfg(unix)]
+        let bad: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]);
+        #[cfg(windows)]
+        let bad: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+        let r = parse_os(["install".into(), bad].into_iter());
+        assert!(r.is_err_and(|e| e.starts_with("not valid Unicode")));
+        assert_eq!(parse_os(["--help".into()].into_iter()), Ok(Cmd::Help));
     }
 
     #[test]

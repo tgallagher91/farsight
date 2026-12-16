@@ -582,6 +582,18 @@ async function test(measure) {
       await v.connect(id, key);
       await v.live();
       const ui = await until(() => rolePid("ui"), "the ui process");
+      // Another process cannot make the ui read through a pointer it chose: WM_DPICHANGED and
+      // WM_WINDOWPOSCHANGING, whose lParam the banner reads, sent and posted with lParam 1.
+      const b = await until(() => find("FarsightBanner").find((x) => x.visible), "the banner");
+      for (const how of ["send", "post"]) {
+        for (const msg of [0x2e0, 0x46]) {
+          const r = run(TESTWIN, [how, String(b.hwnd), String(msg), String(0x600060), "1"]);
+          console.log(`${how} ${msg.toString(16)} with lParam 1 to the banner: exit ${r.code}: ${r.out}`);
+        }
+      }
+      await sleep(1000);
+      assert.equal(rolePid("ui"), ui, "the ui survived window messages with a bad pointer");
+      assert.equal(await v.state(), "live");
       ps(`Stop-Process -Id ${ui} -Force`);
       await until(async () => (await v.state()) !== "live", "the session to end when ui is killed");
       console.log(`after killing ui the viewer shows: ${await v.state()}`);
@@ -1172,6 +1184,8 @@ async function measureAll(page, v, id, key) {
   });
   for (const mode of ["moving", ""]) {
     const w = await window(`measure-${mode || "still"}`, mode);
+    // What is over the strip that carries the time, in case it is not the test window.
+    console.log(`${mode || "still"}: at 480,304: ${testwin("hit", "480", "304")}`);
     await v.connect(id, key);
     await v.live();
     await sleep(3000);

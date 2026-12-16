@@ -149,11 +149,11 @@ impl Agent {
         }
     }
 
-    /// Ends the running session and waits until it has ended, which includes letting go
-    /// of the keys and buttons it held.
-    pub async fn end(&self) {
+    /// Ends the running session for `why` and waits until it has ended, which includes
+    /// letting go of the keys and buttons it held.
+    pub async fn end(&self, why: End) {
         if let Some(old) = self.current.lock().unwrap().take() {
-            let _ = old.send(STOPPED);
+            let _ = old.send(why);
         }
         drop(self.slot.lock().await);
     }
@@ -216,14 +216,22 @@ pub async fn run(
 /// For viewers that never became a session, which the server can send without end.
 pub fn log_limited(text: &str) {
     static LIMIT: std::sync::Mutex<LogLimit> = std::sync::Mutex::new(LogLimit::new());
-    let allowed = LIMIT.lock().unwrap().allow(Instant::now());
-    if let Some(left_out) = allowed {
+    limited(
+        &mut LIMIT.lock().unwrap(),
+        Instant::now(),
+        text,
+        platform::log_event,
+    );
+}
+
+fn limited(limit: &mut LogLimit, now: Instant, text: &str, mut log: impl FnMut(&str)) {
+    if let Some(left_out) = limit.allow(now) {
         if left_out > 0 {
-            platform::log_event(&format!(
+            log(&format!(
                 "{left_out} similar events in the last minute were not logged"
             ));
         }
-        platform::log_event(text);
+        log(text);
     }
 }
 
@@ -352,12 +360,13 @@ impl Reader {
     }
 }
 
-type End = (u16, &'static str);
+pub type End = (u16, &'static str);
 const VIEWER_LEFT: End = (close::ENDED, "viewer left");
 const BAD_MESSAGE: End = (close::ENDED, "bad message");
 const BAD_RECORD: End = (close::ENDED, "a record did not decrypt");
 const REPLACED: End = (close::REPLACED, "replaced by another viewer");
-const STOPPED: End = (close::ENDED, "the agent stopped");
+pub const STOPPED: End = (close::ENDED, "the agent stopped");
+pub const ASSIST_CLOSED: End = (close::ENDED, "the person closed assist");
 
 async fn recv_opt<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
     match rx {
@@ -1049,6 +1058,27 @@ fn capture(
 mod tests {
     use super::*;
     use ViewerToAgent as V;
+
+    #[test]
+    fn refusals_log_at_most_ten_lines_a_minute() {
+        let (mut limit, t0) = (LogLimit::new(), Instant::now());
+        let mut lines = Vec::new();
+        for _ in 0..11 {
+            limited(&mut limit, t0, "refused", |l| lines.push(l.to_owned()));
+        }
+        assert_eq!(lines, ["refused"; 10]);
+        lines.clear();
+        limited(&mut limit, t0 + Duration::from_secs(60), "refused", |l| {
+            lines.push(l.to_owned())
+        });
+        assert_eq!(
+            lines,
+            [
+                "1 similar events in the last minute were not logged",
+                "refused"
+            ]
+        );
+    }
 
     struct Ends {
         ctl: mpsc::Receiver<Vec<u8>>,

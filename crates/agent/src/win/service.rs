@@ -159,14 +159,13 @@ fn supervise(stop: &Owned, wake: &Owned, cad: &Owned) {
     loop {
         // SAFETY: plain call.
         let console = unsafe { WTSGetActiveConsoleSessionId() };
-        // 0xFFFFFFFF: the console is attaching or detaching. Keep things as they are, and
-        // also when it is unknown whether someone is logged on.
+        // 0xFFFFFFFF: the console is attaching or detaching. Keep things as they are.
         let user = (console != u32::MAX).then(|| user_token(console));
         if let Some(Err(e)) = &user
             && !unknown
         {
             log_event(&format!(
-                "Farsight cannot tell whether someone is logged on, so it keeps its host as it is: {e}"
+                "Farsight cannot tell whether someone is logged on, so it starts no host and ends one that started with nobody logged on: {e}"
             ));
         }
         unknown = matches!(user, Some(Err(_)));
@@ -192,7 +191,7 @@ fn supervise(stop: &Owned, wake: &Owned, cad: &Owned) {
                     backoff.as_secs()
                 ));
             }
-            if exited || want.is_some_and(|w| w != h.key) {
+            if exited || !host_fits(h.key, want, unknown) {
                 host = None;
             }
         }
@@ -241,6 +240,17 @@ fn supervise(stop: &Owned, wake: &Owned, cad: &Owned) {
             _ => {}
         }
     }
+}
+
+/// Whether a host started for `key` (console session, someone logged on) may go on, given
+/// the session and user wanted now: `None` while the console changes or, with `unknown`,
+/// when it cannot be told whether someone is logged on. A host started with nobody logged
+/// on shows no banner, and someone may have logged on since, so it must end.
+fn host_fits(key: (u32, bool), want: Option<(u32, bool)>, unknown: bool) -> bool {
+    if unknown {
+        return key.1;
+    }
+    want.is_none_or(|w| w == key)
 }
 
 /// An unnamed, inheritable, manual-reset event for the host's stdin.
@@ -353,4 +363,20 @@ fn send_sas(console: u32) {
     // SAFETY: the signature matches the documented one.
     unsafe { send_sas(false.into()) };
     log_event(&format!("Farsight sent Ctrl+Alt+Del to session {console}."));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_fits;
+
+    #[test]
+    fn a_host_without_banner_ends_while_the_user_is_unknown() {
+        assert!(!host_fits((1, false), None, true));
+        assert!(host_fits((1, true), None, true));
+        // The console is changing.
+        assert!(host_fits((1, false), None, false));
+        assert!(host_fits((1, true), Some((1, true)), false));
+        assert!(!host_fits((1, false), Some((1, true)), false));
+        assert!(!host_fits((1, true), Some((2, true)), false));
+    }
 }

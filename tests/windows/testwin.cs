@@ -6,7 +6,8 @@
 //   testwin find CLASS       Prints the top-level windows of that class as JSON.
 //   testwin click X Y        Clicks there with the local mouse.
 //   testwin desktop          Prints the name of the input desktop, or the error.
-//   testwin send HWND MSG WP Sends a window message and prints the result.
+//   testwin send HWND MSG WP [LP]  Sends a window message and prints the result.
+//   testwin post HWND MSG WP LP    Posts one and prints whether it was posted.
 //   testwin readconsole FILE Writes the text of the console it runs in to FILE.
 //   testwin clipowner        Prints the process that has the clipboard open, if any.
 //   testwin hit X Y          Prints the window at that point: class, id, text, process.
@@ -46,6 +47,7 @@ static class TestWin {
     [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
     [DllImport("user32.dll")] static extern IntPtr GetOpenClipboardWindow();
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr wp, IntPtr lp);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool PostMessage(IntPtr h, uint msg, IntPtr wp, IntPtr lp);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateFile(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
@@ -78,8 +80,13 @@ static class TestWin {
             case "click": return Click(int.Parse(a[1]), int.Parse(a[2]));
             case "desktop": Console.WriteLine(InputDesktop()); return 0;
             case "send":
-                Console.WriteLine(SendMessage(new IntPtr(long.Parse(a[1])), uint.Parse(a[2]), new IntPtr(long.Parse(a[3])), IntPtr.Zero).ToInt64());
+                Console.WriteLine(SendMessage(new IntPtr(long.Parse(a[1])), uint.Parse(a[2]), new IntPtr(long.Parse(a[3])), new IntPtr(a.Length > 4 ? long.Parse(a[4]) : 0)).ToInt64());
                 return 0;
+            case "post": {
+                bool ok = PostMessage(new IntPtr(long.Parse(a[1])), uint.Parse(a[2]), new IntPtr(long.Parse(a[3])), new IntPtr(long.Parse(a[4])));
+                Console.WriteLine(ok ? "posted" : "error " + Marshal.GetLastWin32Error());
+                return 0;
+            }
             case "readconsole": return ReadConsole(a[1]);
             case "clipowner": {
                 IntPtr h = GetOpenClipboardWindow();
@@ -107,7 +114,7 @@ static class TestWin {
                 Console.WriteLine("{0},{1},{2}", c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff);
                 return 0;
             }
-            default: Console.Error.WriteLine("usage: testwin window LOG [moving] | find CLASS | click X Y | desktop | send HWND MSG WP | readconsole FILE | clipowner | hit X Y | imagename PID | release | syscolor N"); return 2;
+            default: Console.Error.WriteLine("usage: testwin window LOG [moving] | find CLASS | click X Y | desktop | send HWND MSG WP [LP] | post HWND MSG WP LP | readconsole FILE | clipowner | hit X Y | imagename PID | release | syscolor N"); return 2;
         }
     }
 

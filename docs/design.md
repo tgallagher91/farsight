@@ -108,6 +108,8 @@ The viewer opens `/ws/view?machine={id}` or `/ws/view?assist={number}`. This nee
 
 Close codes: 4000 ended, 4001 machine offline, 4002 no answer, 4003 not allowed, 4004 replaced by another viewer.
 
+After it closes, the agent reads until the viewer's side has closed too, for up to 5 seconds, so that its `bye` is not lost to a reset connection. A viewer that replaces a session can wait that long before its own starts.
+
 ### Handshake
 
 Binary messages. The viewer is SPAKE2 side A and the agent is side B.
@@ -159,8 +161,8 @@ These come from Microsoft's documentation and from reading how existing tools be
 
 - The service duplicates its own token, sets `TokenSessionId`, and starts the host with `CreateProcessAsUserW` on `winsta0\default` in a kill-on-close job. It does not open `winlogon.exe`.
 - It restarts the host when the console session changes. It listens for session-change events and also checks every 3 seconds. Session `0xFFFFFFFF` means there is none yet.
-- To stop a host, on service stop, shutdown, uninstall, update or a session change, the service sets an unnamed event that it passed to the host as its only inherited handle, in place of stdin. The host ends its session, which lets go of the keys and buttons it held, and exits. It sends the viewer no `bye`, so the viewer reconnects as after a lost connection. After 2 seconds the service closes the job, which ends a host that has not.
-- The host starts the `ui` process with the user's token from `WTSQueryUserToken`, and talks to it over inherited anonymous pipes. Only `ERROR_NO_TOKEN` means that nobody is logged on, and only then does a session run without the `ui` process; any other failure ends the session. There is no named pipe to squat on or to secure. The host treats what `ui` sends as untrusted.
+- To stop a host, on service stop, shutdown, uninstall, update or a session change, the service sets an unnamed event that it passed to the host as its only inherited handle, in place of stdin. The host ends its session, which lets go of the keys and buttons it held, and exits. It sends the viewer no `bye`, so the viewer reconnects as after a lost connection. After 2 seconds the service closes the job, which ends a host that has not. When the person closes the assist window, the session ends with `bye`.
+- The host starts the `ui` process with the user's token from `WTSQueryUserToken`, and talks to it over inherited anonymous pipes. Only `ERROR_NO_TOKEN` means that nobody is logged on, and only then does a session run without the `ui` process; any other failure ends the session. While the service cannot tell whether someone is logged on, it starts no host and ends one that started with nobody logged on, because that host shows no banner. There is no named pipe to squat on or to secure. The host treats what `ui` sends as untrusted.
 - Handles pass only from parent to child, so the host cannot hand the service anything. Ctrl+Alt+Del therefore uses a named event that only SYSTEM may open, and the service calls `SendSAS`. The event carries no data.
 - SYSTEM processes never open a path supplied by a viewer or a user.
 - `farsight.exe` loads DLLs from System32 only, because the assist exe runs from a downloads folder. Its load configuration sets `DependentLoadFlags` for its own imports, imports whose own imports are not KnownDLLs are delay loaded, and `main` calls `SetDefaultDllDirectories` before they load.
@@ -196,6 +198,8 @@ These come from Microsoft's documentation and from reading how existing tools be
 - With Windows 11 Administrator protection on, elevation can need Windows Hello at the machine.
 - A machine with no monitor needs a dummy plug or a virtual display driver.
 - A sleeping machine cannot be reached.
+- If the service process dies or is killed, the job ends the host at once, and keys and buttons it held stay down.
+- An existing `%ProgramFiles%\Farsight` gets the protected DACL, but files that others put there before keep their owner, and an update keeps the settings of the configuration file it finds. A folder that ordinary users could write to was already a misconfiguration of Program Files.
 - Install trusts the storage it runs from. Pinning its file stops other users of this computer, but not whoever controls the file server, removable disk or virtual disk it was started from.
 
 ## Hosting the server

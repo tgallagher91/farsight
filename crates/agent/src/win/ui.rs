@@ -455,7 +455,9 @@ unsafe fn free_fonts(h: HWND) {
         Some(fonts.swap_remove(i).1)
     });
     if let Some(f) = old {
-        // SAFETY: fonts this thread made, which no window uses any more.
+        // SAFETY: fonts this thread made. On a DPI change the children still hold them
+        // until the layout sets the new ones; a deleted HFONT there is a stale handle that
+        // GDI checks, not memory that is read.
         unsafe {
             let _ = DeleteObject(f.normal.into());
             let _ = DeleteObject(f.big.into());
@@ -596,7 +598,9 @@ unsafe fn keep_visible(h: HWND) {
 }
 
 unsafe fn dpi_changed(h: HWND, lp: LPARAM, layout: unsafe fn(HWND)) {
-    // SAFETY: WM_DPICHANGED passes the suggested window rectangle.
+    // SAFETY: WM_DPICHANGED passes the suggested window rectangle. Another process cannot
+    // pass a pointer of its own: the system copies the rectangle when it sends the message
+    // across processes, and refuses to post it (part 6 of tests/windows checks this).
     unsafe {
         let r = *(lp.0 as *const RECT);
         let flags = SWP_NOZORDER | SWP_NOACTIVATE;
@@ -1122,7 +1126,8 @@ unsafe fn reassert(h: HWND) {
 }
 
 unsafe extern "system" fn banner_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // SAFETY: messages for our banner, on its thread.
+    // SAFETY: messages for our banner, on its thread. The system copies the WINDOWPOS and
+    // RECT of messages sent from other processes, and refuses to post them; see dpi_changed.
     unsafe {
         match msg {
             // Dragging anywhere but the button moves it.
