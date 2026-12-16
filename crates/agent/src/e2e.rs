@@ -596,6 +596,34 @@ async fn stopping_the_agent_releases_input_and_ends_the_session() {
     assert_eq!(code, Some(close::ENDED));
 }
 
+#[tokio::test]
+async fn after_its_close_the_agent_waits_for_the_other_side() {
+    use tokio::io::AsyncWriteExt;
+    let _env = env("decline").await;
+    let mut agent = unattended(ALL).await;
+    let mut v = agent.viewer().await.unwrap();
+    assert!(matches!(v.json().await, AgentToViewer::Ready { .. }));
+    // A record that does not decrypt ends the session; the viewer, not knowing yet, keeps
+    // sending, as it acknowledges frames.
+    v.ws.send(Message::binary(vec![0u8; 64])).await.unwrap();
+    for _ in 0..20 {
+        let sealed = v
+            .sealer
+            .seal(&Payload::Json(V::Keyframe {}).encode())
+            .unwrap();
+        v.ws.send(Message::binary(sealed)).await.unwrap();
+    }
+    // The agent's bye and close are here, unanswered. An agent that dropped its socket
+    // now, with those messages unread, would reset the connection, and a relay writing
+    // to it would end the relay before passing the bye on.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let open = v.ws.get_mut().write_all(&[0x81]).await.is_ok();
+    assert!(
+        open,
+        "the agent closed its socket before the other side did"
+    );
+}
+
 fn sha256(data: &[u8]) -> String {
     Sha256::digest(data)
         .iter()

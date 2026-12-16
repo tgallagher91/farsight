@@ -104,7 +104,7 @@ Messages on `/ws/agent` are at most 64 KiB (`MAX_CONTROL`); the largest legitima
 
 ### Relay
 
-The viewer opens `/ws/view?machine={id}` or `/ws/view?assist={number}`. This needs a login cookie and a matching `Origin` header. The server creates a random 128-bit session token, valid once for 15 seconds, and sends `connect`. When both sockets are open, it copies binary messages both ways, waiting on the slower side, and closes both when either closes. When a side can no longer be written to, the other direction gets 2 seconds to deliver what that side sent before it went, such as the agent's `bye`. The largest message is 4 MiB.
+The viewer opens `/ws/view?machine={id}` or `/ws/view?assist={number}`. This needs a login cookie and a matching `Origin` header. The server creates a random 128-bit session token, valid once for 15 seconds, and sends `connect`. When both sockets are open, it copies binary messages both ways, waiting on the slower side, and closes both when either closes. The largest message is 4 MiB.
 
 Close codes: 4000 ended, 4001 machine offline, 4002 no answer, 4003 not allowed, 4004 replaced by another viewer.
 
@@ -196,6 +196,7 @@ These come from Microsoft's documentation and from reading how existing tools be
 - With Windows 11 Administrator protection on, elevation can need Windows Hello at the machine.
 - A machine with no monitor needs a dummy plug or a virtual display driver.
 - A sleeping machine cannot be reached.
+- Install trusts the storage it runs from. Pinning its file stops other users of this computer, but not whoever controls the file server, removable disk or virtual disk it was started from.
 
 ## Hosting the server
 

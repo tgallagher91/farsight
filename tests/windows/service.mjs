@@ -557,9 +557,10 @@ async function test(measure) {
       // text and the button.
       const [bl, bt, br, bb] = banner[0].rect;
       const face = testwin("syscolor", "15").split(",").map(Number);
-      const points = [bl + 5, (bl + br) >> 1, br - 5].flatMap((x) => [[x, bt + 3], [x, bb - 4]]);
+      const points = [bl + 8, (bl + br) >> 1, br - 8].flatMap((x) => [[x, bt + 4], [x, bb - 5]]);
       let inBanner = [];
-      const isFace = () => inBanner.every((p) => face.every((c, k) => Math.abs(c - p[k]) <= 24));
+      // Wider than elsewhere: the video's colour is coarser next to the banner's border.
+      const isFace = () => inBanner.every((p) => face.every((c, k) => Math.abs(c - p[k]) <= 32));
       await until(async () => {
         inBanner = await pixels(page, points);
         return isFace();
@@ -916,7 +917,9 @@ async function test(measure) {
       console.log(
         unlocked
           ? "UNEXPECTED PASS on windows-2022: typing the password at the lock screen unlocked it. Remove the known failure."
-          : "KNOWN FAILURE on windows-2022: typing the password at the lock screen did not unlock it (cause unknown; see the comment in service.mjs).",
+          : "KNOWN FAILURE on windows-2022: typing the password at the lock screen did not unlock it. Known: after Ctrl+Alt+Del the picture is one colour (0,89,154, " +
+            "the logon background), no frame arrives in 3 s, the viewer shows no notice, the agent logs no capture error and the typed password makes no logon event; " +
+            "the same agent unlocks Windows Server 2025. Cause unknown.",
       );
       if (!unlocked) return;
     }

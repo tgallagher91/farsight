@@ -203,7 +203,14 @@ pub async fn run(
     let mut link = Link { sink, sealer };
     let mut reader = Reader { stream, opener };
     let end = serve(&agent, &mut link, &mut reader, &operator, &mut cancel).await;
-    let _ = tokio::time::timeout(PEER_WAIT, link.close(end)).await;
+    // Then reads until the other side closes too. Dropped any earlier, with the viewer's
+    // messages unread, the socket is reset, and the server, failing to write to it, ends
+    // the relay before the bye has reached the viewer, which then reconnects.
+    let _ = tokio::time::timeout(PEER_WAIT, async {
+        link.close(end).await;
+        while let Some(Ok(_)) = reader.stream.next().await {}
+    })
+    .await;
 }
 
 /// For viewers that never became a session, which the server can send without end.

@@ -291,10 +291,14 @@ fn computer_name() -> Result<String, String> {
 /// while it is open. A running exe can be renamed and another file put under its name, so
 /// the file is matched to the running image itself, not by its name.
 fn running_image() -> Result<File, String> {
+    open_image(&std::env::current_exe().map_err(|e| e.to_string())?)
+}
+
+/// Opens `exe` as `running_image` describes, if it is this process's image.
+fn open_image(exe: &Path) -> Result<File, String> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Memory::*;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", exe.display());
     // SAFETY: valid name; the handle is owned by the File.
     let file = unsafe {
@@ -629,4 +633,21 @@ fn schedule_delete(path: &Path) {
             MOVEFILE_DELAY_UNTIL_REBOOT,
         )
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_running_image_is_taken() {
+        let me = std::env::current_exe().unwrap();
+        assert!(open_image(&me).is_ok());
+        // The same bytes under another name are another file.
+        let copy = std::env::temp_dir().join(format!("farsight-image-{}.exe", std::process::id()));
+        std::fs::copy(&me, &copy).unwrap();
+        let other = open_image(&copy);
+        let _ = std::fs::remove_file(&copy);
+        assert!(other.is_err());
+    }
 }

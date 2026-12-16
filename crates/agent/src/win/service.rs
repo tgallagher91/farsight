@@ -154,14 +154,26 @@ fn supervise(stop: &Owned, wake: &Owned, cad: &Owned) {
     let mut backoff = Duration::ZERO;
     let mut not_before = Instant::now();
     let mut last_sas: Option<Instant> = None;
+    // Whether the last check could not tell if someone is logged on; logged once.
+    let mut unknown = false;
     loop {
         // SAFETY: plain call.
         let console = unsafe { WTSGetActiveConsoleSessionId() };
         // 0xFFFFFFFF: the console is attaching or detaching. Keep things as they are, and
         // also when it is unknown whether someone is logged on.
-        let want = (console != u32::MAX)
-            .then(|| user_token(console).ok().map(|t| (console, t.is_some())))
-            .flatten();
+        let user = (console != u32::MAX).then(|| user_token(console));
+        if let Some(Err(e)) = &user
+            && !unknown
+        {
+            log_event(&format!(
+                "Farsight cannot tell whether someone is logged on, so it keeps its host as it is: {e}"
+            ));
+        }
+        unknown = matches!(user, Some(Err(_)));
+        let want = match user {
+            Some(Ok(t)) => Some((console, t.is_some())),
+            _ => None,
+        };
         if let Some(h) = &host {
             // SAFETY: the process handle is valid while `h` lives.
             let exited = unsafe { WaitForSingleObject(h.process.0, 0) } == WAIT_OBJECT_0;
